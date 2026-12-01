@@ -181,3 +181,53 @@ fn json_format_schema_syncs_updates_and_remains_idempotent() {
     }
     assert_eq!(server.writes.len(), 2);
 }
+
+#[test]
+fn issue_7_reported_dto_syncs_updates_and_remains_idempotent() {
+    let mut server = Server::default();
+    for (pattern, action) in [("yyyy-MM-dd", "新增"), ("yyyy/MM/dd", "更新")] {
+        let source = include_str!("fixtures/json_format/ModelAchievementLedgerResp.java")
+            .replace("yyyy-MM-dd", pattern);
+        let input = [
+            (
+                "Demo.java".into(),
+                r#"@RestController class Demo {
+                @PostMapping("/ledger") public ModelAchievementLedgerResp ledger(
+                    @RequestBody ModelAchievementLedgerResp body) { return body; }
+            }"#
+                .into(),
+            ),
+            ("ModelAchievementLedgerResp.java".into(), source),
+        ];
+        let apis = parse::analyze(&input, &["Demo.java".into()]).unwrap();
+        let plan = preview(&mut server, &apis).unwrap();
+        assert_eq!(plan.items[0].action, action);
+        execute(&mut server, &plan, &[0]).unwrap();
+        assert_eq!(server.interfaces.len(), 1);
+        assert_eq!(server.interfaces[0]["_id"], 10);
+        for body in ["req_body_other", "res_body"] {
+            let schema: Value =
+                serde_json::from_str(server.interfaces[0][body].as_str().unwrap()).unwrap();
+            assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
+            let date = &schema["properties"]["statDate"];
+            assert_eq!(date["type"], "string");
+            assert!(date.get("format").is_none());
+            assert!(date["description"].as_str().unwrap().contains(pattern));
+            assert_eq!(schema["properties"]["models"]["type"], "array");
+            for nested in [
+                &schema["properties"]["models"]["items"],
+                &schema["properties"]["totalRow"],
+            ] {
+                assert_eq!(nested["properties"].as_object().unwrap().len(), 2);
+                assert_eq!(nested["properties"]["id"]["type"], "integer");
+                assert_eq!(nested["properties"]["Name"]["type"], "string");
+            }
+        }
+        let retry = preview(&mut server, &apis).unwrap();
+        assert_eq!(retry.items[0].action, "未变化");
+        let writes = server.writes.len();
+        execute(&mut server, &retry, &[0]).unwrap();
+        assert_eq!(server.writes.len(), writes);
+    }
+    assert_eq!(server.writes.len(), 2);
+}

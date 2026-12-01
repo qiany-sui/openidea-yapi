@@ -240,6 +240,39 @@ fn issue_7_member_formats_do_not_become_annotations_on_later_types() {
 }
 
 #[test]
+fn issue_7_reported_dto_preserves_date_and_both_nested_properties() {
+    let input = [
+        (
+            "LedgerController.java".into(),
+            r#"@RestController class LedgerController {
+            @PostMapping("/ledger") public ModelAchievementLedgerResp ledger(
+                @RequestBody ModelAchievementLedgerResp body) { return body; }
+        }"#
+            .into(),
+        ),
+        (
+            "ModelAchievementLedgerResp.java".into(),
+            include_str!("fixtures/json_format/ModelAchievementLedgerResp.java").into(),
+        ),
+    ];
+    let apis = analyze(&input, &["LedgerController.java".into()]).unwrap();
+    let item = json!({"type":"object","properties":{"id":{"type":"integer"},"Name":{"type":"string"}},"required":[]});
+    for schema in [
+        apis[0].request_schema.as_ref().unwrap(),
+        &apis[0].response_schema,
+    ] {
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
+        let date = &schema["properties"]["statDate"];
+        assert_eq!(date["type"], "string");
+        assert!(date.get("format").is_none());
+        assert!(date["description"].as_str().unwrap().contains("yyyy-MM-dd"));
+        assert_eq!(schema["properties"]["models"]["type"], "array");
+        assert_eq!(schema["properties"]["models"]["items"], item);
+        assert_eq!(schema["properties"]["totalRow"], item);
+    }
+}
+
+#[test]
 fn json_format_qualified_annotations_and_explicit_record_accessor_are_read() {
     for dto in [
         r#"class Stat { @com.fasterxml.jackson.annotation.JsonFormat(pattern="yyyy/MM/dd") LocalDate statDate; }"#,

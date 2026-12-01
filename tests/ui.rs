@@ -579,7 +579,7 @@ fn issue_5_json_format_reaches_yapi_preview_in_large_and_small_projects() {
 }
 
 #[test]
-fn issue_7_json_format_and_nested_types_reach_preview_in_large_and_small_projects() {
+fn issue_7_reported_dto_reaches_preview_in_large_and_small_projects() {
     for large in [false, true] {
         let h = if large {
             large_project()
@@ -592,20 +592,16 @@ fn issue_7_json_format_and_nested_types_reach_preview_in_large_and_small_project
             ])
         };
         h.add_file(
-            "StatController.java",
-            r#"@RestController class StatController {
-            @GetMapping("/stats") public Stat stat() { return null; }
+            "LedgerController.java",
+            r#"@RestController class LedgerController {
+            @GetMapping("/ledger") public ModelAchievementLedgerResp ledger() { return null; }
         }"#,
         );
         h.add_file(
-            "Stat.java",
-            r#"class Stat {
-            @JsonFormat(pattern="yyyy-MM-dd", timezone="GMT+8") LocalDate statDate;
-            Detail detail;
-            static class Detail { String name; }
-        }"#,
+            "ModelAchievementLedgerResp.java",
+            include_str!("fixtures/json_format/ModelAchievementLedgerResp.java"),
         );
-        h.select_paths(&["/project/StatController.java"]);
+        h.select_paths(&["/project/LedgerController.java"]);
         let mut p = YapiPlugin::default();
         p.run_command("preview", &h.invocation(), None).unwrap();
         assert!(h.process_runs().is_empty());
@@ -629,16 +625,24 @@ fn issue_7_json_format_and_nested_types_reach_preview_in_large_and_small_project
         let result = last(&h);
         let item = &result["plan"]["items"][0];
         assert_eq!(item["action"], "新增", "{result}");
+        assert_eq!(item["payload"]["path"], "/ledger");
         let schema: Value =
             serde_json::from_str(item["payload"]["res_body"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            schema["properties"]["detail"]["properties"]["name"]["type"],
-            "string"
-        );
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
+        assert_eq!(schema["properties"]["models"]["type"], "array");
+        for nested in [
+            &schema["properties"]["models"]["items"],
+            &schema["properties"]["totalRow"],
+        ] {
+            assert_eq!(nested["properties"].as_object().unwrap().len(), 2);
+            assert_eq!(nested["properties"]["id"]["type"], "integer");
+            assert_eq!(nested["properties"]["Name"]["type"], "string");
+        }
+        assert_eq!(schema["properties"]["statDate"]["type"], "string");
+        assert!(schema["properties"]["statDate"].get("format").is_none());
         let desc = schema["properties"]["statDate"]["description"]
             .as_str()
             .unwrap();
         assert!(desc.contains("yyyy-MM-dd"), "{schema}");
-        assert!(desc.contains("GMT+8"), "{schema}");
     }
 }
