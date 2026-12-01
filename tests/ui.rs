@@ -577,3 +577,72 @@ fn issue_5_json_format_reaches_yapi_preview_in_large_and_small_projects() {
         assert!(field["description"].as_str().unwrap().contains("GMT+8"));
     }
 }
+
+#[test]
+fn issue_7_reported_dto_reaches_preview_in_large_and_small_projects() {
+    for large in [false, true] {
+        let h = if large {
+            large_project()
+        } else {
+            MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "storage",
+                "process:curl",
+            ])
+        };
+        h.add_file(
+            "LedgerController.java",
+            r#"@RestController class LedgerController {
+            @GetMapping("/ledger") public ModelAchievementLedgerResp ledger() { return null; }
+        }"#,
+        );
+        h.add_file(
+            "ModelAchievementLedgerResp.java",
+            include_str!("fixtures/json_format/ModelAchievementLedgerResp.java"),
+        );
+        h.select_paths(&["/project/LedgerController.java"]);
+        let mut p = YapiPlugin::default();
+        p.run_command("preview", &h.invocation(), None).unwrap();
+        assert!(h.process_runs().is_empty());
+        h.on_process("curl", |_, stdin| {
+            let data = if stdin.unwrap().contains("/api/project/get") {
+                json!({"_id":1,"name":"fixture"})
+            } else {
+                json!([])
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\nOI_YAPI_STATUS:200", json!({"errcode":0,"data":data})),
+                stderr: String::new(),
+            })
+        });
+        event(
+            &mut p,
+            &h,
+            json!({"action":"preview","base":"http://fixture","token":"fixture-token"}),
+        );
+        let result = last(&h);
+        let item = &result["plan"]["items"][0];
+        assert_eq!(item["action"], "新增", "{result}");
+        assert_eq!(item["payload"]["path"], "/ledger");
+        let schema: Value =
+            serde_json::from_str(item["payload"]["res_body"].as_str().unwrap()).unwrap();
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
+        assert_eq!(schema["properties"]["models"]["type"], "array");
+        for nested in [
+            &schema["properties"]["models"]["items"],
+            &schema["properties"]["totalRow"],
+        ] {
+            assert_eq!(nested["properties"].as_object().unwrap().len(), 2);
+            assert_eq!(nested["properties"]["id"]["type"], "integer");
+            assert_eq!(nested["properties"]["Name"]["type"], "string");
+        }
+        assert_eq!(schema["properties"]["statDate"]["type"], "string");
+        assert!(schema["properties"]["statDate"].get("format").is_none());
+        let desc = schema["properties"]["statDate"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(desc.contains("yyyy-MM-dd"), "{schema}");
+    }
+}

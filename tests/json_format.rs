@@ -202,6 +202,77 @@ fn json_format_defaults_do_not_discard_existing_schema() {
 }
 
 #[test]
+fn issue_7_member_formats_do_not_become_annotations_on_later_types() {
+    for dto in [
+        r#"class Stat {
+            @JsonFormat(pattern="yyyy-MM-dd") LocalDate statDate;
+            Detail detail;
+            static class Detail { String name; }
+        }"#,
+        r#"class Stat {
+            @JsonFormat(pattern="yyyy-MM-dd") LocalDate statDate;
+            Detail detail;
+            record Detail(String name) {}
+        }"#,
+        r#"class Earlier { @JsonFormat(pattern="yyyy-MM-dd") LocalDate date; }
+        class Stat { String name; }"#,
+        r#"class Stat {
+            Detail detail;
+            @JsonFormat(pattern="yyyy-MM-dd") public LocalDate getStatDate() { return null; }
+            static class Detail { String name; }
+        }"#,
+    ] {
+        let (_, response) = schemas(dto).unwrap_or_else(|error| panic!("{dto}: {error}"));
+        if dto.contains("Detail") {
+            assert_eq!(
+                response["properties"]["detail"]["properties"]["name"]["type"],
+                "string"
+            );
+            let date = &response["properties"]["statDate"];
+            assert_eq!(date["type"], "string");
+            assert!(date.get("format").is_none());
+            assert!(date["description"].as_str().unwrap().contains("yyyy-MM-dd"));
+        } else {
+            assert_eq!(response["properties"]["name"]["type"], "string");
+            assert_eq!(response["properties"].as_object().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn issue_7_reported_dto_preserves_date_and_both_nested_properties() {
+    let input = [
+        (
+            "LedgerController.java".into(),
+            r#"@RestController class LedgerController {
+            @PostMapping("/ledger") public ModelAchievementLedgerResp ledger(
+                @RequestBody ModelAchievementLedgerResp body) { return body; }
+        }"#
+            .into(),
+        ),
+        (
+            "ModelAchievementLedgerResp.java".into(),
+            include_str!("fixtures/json_format/ModelAchievementLedgerResp.java").into(),
+        ),
+    ];
+    let apis = analyze(&input, &["LedgerController.java".into()]).unwrap();
+    let item = json!({"type":"object","properties":{"id":{"type":"integer"},"Name":{"type":"string"}},"required":[]});
+    for schema in [
+        apis[0].request_schema.as_ref().unwrap(),
+        &apis[0].response_schema,
+    ] {
+        assert_eq!(schema["properties"].as_object().unwrap().len(), 3);
+        let date = &schema["properties"]["statDate"];
+        assert_eq!(date["type"], "string");
+        assert!(date.get("format").is_none());
+        assert!(date["description"].as_str().unwrap().contains("yyyy-MM-dd"));
+        assert_eq!(schema["properties"]["models"]["type"], "array");
+        assert_eq!(schema["properties"]["models"]["items"], item);
+        assert_eq!(schema["properties"]["totalRow"], item);
+    }
+}
+
+#[test]
 fn json_format_qualified_annotations_and_explicit_record_accessor_are_read() {
     for dto in [
         r#"class Stat { @com.fasterxml.jackson.annotation.JsonFormat(pattern="yyyy/MM/dd") LocalDate statDate; }"#,
