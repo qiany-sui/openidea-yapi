@@ -52,6 +52,7 @@ HTTP 是明文传输，只应在你认可的内网使用。GET 的 query token �
 - Java Spring MVC 的 `Get/Post/Put/Delete/PatchMapping`、明确指定 HTTP 方法的 `RequestMapping`，字面量路径及路径数组。
 - path/query/header、JSON `RequestBody`；简单 DTO 查询参数展开。
 - 基本类型、数组、List/Set、String 键的 Map、Object 动态 JSON、项目内 DTO 与 record、简单泛型包装类；ResponseEntity/HttpEntity 的响应正文。
+- Java 枚举可来自项目源码（含成员枚举）或 Maven 依赖 JAR。JSON 请求体和响应体按声明顺序生成字符串取值列表，例如 `PERSON(1), COMPANY(2)` 生成 `{"type":"string","enum":["PERSON","COMPANY"]}`。支持常量上的 `@JsonProperty` 字面量改名。遇到 `@JsonValue`、`@JsonCreator`、自定义序列化或重复取值时会提示并停止，不推测构造参数的含义。
 - Maven 已解析版本对应的依赖 JAR 类型，按需提取字段、泛型及公开 getter；例如外部 `ApiResponse<YourDto>` 的 `data` 使用真实 DTO 展开，不硬编码包装字段。项目源码优先。
 - Javadoc、Swagger 常见说明，NotNull/NotEmpty/NotBlank、JsonProperty 重命名和 JsonIgnore；JsonCreator 属性构造参数的 required、常见 JsonInclude。计算 getter 仅进入响应模型。
 - `@JsonFormat`：Date、LocalDate、LocalDateTime、Instant、OffsetDateTime、ZonedDateTime 的字面量 pattern/timezone/locale；保留格式、时区和区域说明，自定义日期模板不冒充 JSON Schema 正则或 ISO `date-time`。支持标量 `shape=STRING` 及 Date 数值时间戳形状；字段、getter、record 和外部依赖元数据使用相同规则。字段与 getter 同时标注时，响应优先 getter，请求优先字段或 JsonCreator 参数的完整注解。
@@ -60,7 +61,7 @@ HTTP 是明文传输，只应在你认可的内网使用。GET 的 query token �
 
 `Object` 对应不限制 JSON 类型的 schema `{}`，`Map<String,Object>` 对应允许任意值的对象；不会臆造动态键。依赖读取器不调用静态初始化、构造器或 getter。Maven 使用受信任项目的配置和扩展；本机缺少实际 JAR、类型歧义或无法表达的序列化规则仍需处理后再同步。每次同步会重新解析依赖，防止预览后版本变化。
 
-以下结构会报错而不生成部分 schema：缺失或有歧义的 DTO、继承、enum、循环引用、泛型边界、不支持的 Jackson 序列化注解、文件上传/Cookie/复杂查询参数、动态路径或映射条件。不解析 Kotlin、运行时配置、ControllerAdvice、全局响应包装、自定义注解或自定义 Jackson 序列化器。Java 标识符解析目前限 ASCII；classpath 中同名类按依赖顺序首次命中，不模拟运行期类加载器。扫描源码不是运行期契约推导，预览时仍应核对实际接口行为。
+以下结构会报错而不生成部分 schema：缺失或有歧义的 DTO、继承、循环引用、泛型边界、不支持的 Jackson 序列化注解、文件上传/Cookie/复杂查询参数、动态路径或映射条件。不解析 Kotlin、运行时配置、ControllerAdvice、全局响应包装、自定义注解或自定义 Jackson 序列化器。Java 标识符解析目前限 ASCII；classpath 中同名类按依赖顺序首次命中，不模拟运行期类加载器。扫描源码不是运行期契约推导，预览时仍应核对实际接口行为。
 
 大项目源码查找：项目超过 5000 个 Java 文件时，先读取所选 Controller，再按接口模型引用的 `类型名.java` 查找源码，校验真实 package/class 后解析，项目源码优先于 Maven 依赖。此模式要求每个顶层类型使用独立文件，DTO 文件名与顶层类型名一致；支持文件内的静态成员类及嵌套 record，按外围类型作用域解析，`Outer.Inner` 从 `Outer.java` 查找。一个相关文件声明多个顶层类型时仍明确报错，避免漏检附带类型的同名歧义。将未被读取的 package-private 类型放在其他名称文件中的布局暂不支持。找不到定义时仍明确报错，不生成占位 schema。小项目保留原有多顶层类/非标准文件名兼容。外部 JAR 中直接以 `Outer.Inner` 规范名引用的类型尚未扩展支持。
 

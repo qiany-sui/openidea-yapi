@@ -579,6 +579,60 @@ fn issue_5_json_format_reaches_yapi_preview_in_large_and_small_projects() {
 }
 
 #[test]
+fn issue_9_recipient_enum_reaches_preview_in_large_and_small_projects() {
+    for large in [false, true] {
+        let h = if large {
+            large_project()
+        } else {
+            MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "storage",
+                "process:curl",
+            ])
+        };
+        h.add_file("api/Orders.java", r#"package api; import dto.CostOrderRecipientsListV2Resp;
+            @RestController class Orders {
+                @GetMapping("/recipients") public CostOrderRecipientsListV2Resp list() { return null; }
+            }"#);
+        h.add_file("dto/CostOrderRecipientsListV2Resp.java",
+            "package dto; import model.RecipientType; class CostOrderRecipientsListV2Resp { RecipientType recipientType; }");
+        h.add_file("model/RecipientType.java",
+            "package model; enum RecipientType { PERSON(1), COMPANY(2); RecipientType(int code) {} }");
+        h.select_paths(&["/project/api/Orders.java"]);
+        let mut p = YapiPlugin::default();
+        p.run_command("preview", &h.invocation(), None).unwrap();
+        assert!(h.process_runs().is_empty());
+        h.on_process("curl", |_, stdin| {
+            let data = if stdin.unwrap().contains("/api/project/get") {
+                json!({"_id":1,"name":"fixture"})
+            } else {
+                json!([])
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\nOI_YAPI_STATUS:200", json!({"errcode":0,"data":data})),
+                stderr: String::new(),
+            })
+        });
+        event(
+            &mut p,
+            &h,
+            json!({"action":"preview","base":"http://fixture","token":"fixture-token"}),
+        );
+        let result = last(&h);
+        let item = &result["plan"]["items"][0];
+        assert_eq!(item["action"], "新增", "{result}");
+        let schema: Value =
+            serde_json::from_str(item["payload"]["res_body"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            schema["properties"]["recipientType"],
+            json!({"type":"string","enum":["PERSON","COMPANY"]})
+        );
+    }
+}
+
+#[test]
 fn issue_7_reported_dto_reaches_preview_in_large_and_small_projects() {
     for large in [false, true] {
         let h = if large {

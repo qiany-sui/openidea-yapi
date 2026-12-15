@@ -108,11 +108,17 @@ public final class DependencyTypes {
         String packageName, className, declaration;
         final List<String> annotations = new ArrayList<>();
         final List<String> members = new ArrayList<>();
+        List<String> enumConstants;
         Source() { super(Opcodes.ASM9); }
         @Override public void visit(int version, int access, String name, String signature, String parent, String[] interfaces) {
             int split = name.lastIndexOf('/');
             packageName = split < 0 ? "" : name.substring(0, split).replace('/', '.');
             className = name.substring(split + 1);
+            if ((access & Opcodes.ACC_ENUM) != 0) {
+                enumConstants = new ArrayList<>();
+                declaration = "enum " + className;
+                return;
+            }
             String tail = "";
             if (signature != null) {
                 TraceSignatureVisitor visitor = new TraceSignatureVisitor(access);
@@ -121,7 +127,7 @@ public final class DependencyTypes {
             } else if (parent != null && !parent.equals("java/lang/Object") && !parent.equals("java/lang/Record")) {
                 tail = " extends " + parent.replace('/', '.');
             }
-            String kind = (access & Opcodes.ACC_ENUM) != 0 ? "enum" : (access & Opcodes.ACC_INTERFACE) != 0 ? "interface" : "class";
+            String kind = (access & Opcodes.ACC_INTERFACE) != 0 ? "interface" : "class";
             if ((access & Opcodes.ACC_RECORD) != 0) {
                 kind = "record";
                 tail = tail.replace(" extends java.lang.Record", "");
@@ -135,11 +141,17 @@ public final class DependencyTypes {
             return annotation(descriptor, annotations);
         }
         @Override public FieldVisitor visitField(int access, String name, String descriptor, String signature, Object value) {
-            if ((access & (Opcodes.ACC_STATIC | Opcodes.ACC_TRANSIENT | Opcodes.ACC_SYNTHETIC)) != 0) return null;
+            // 枚举常量本身也是静态字段，不能和普通静态字段、编译器生成的 $VALUES 一起过滤。
+            boolean constant = enumConstants != null && (access & Opcodes.ACC_ENUM) != 0;
+            if (!constant && (access & (Opcodes.ACC_STATIC | Opcodes.ACC_TRANSIENT | Opcodes.ACC_SYNTHETIC)) != 0) return null;
             List<String> anns = new ArrayList<>();
             return new FieldVisitor(Opcodes.ASM9) {
                 @Override public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) { return annotation(descriptor, anns); }
-                @Override public void visitEnd() { members.add(String.join(" ", anns) + " " + type(descriptor, signature) + " " + name + ";"); }
+                @Override public void visitEnd() {
+                    String prefix = String.join(" ", anns) + " ";
+                    if (constant) enumConstants.add(prefix + name);
+                    else members.add(prefix + type(descriptor, signature) + " " + name + ";");
+                }
             };
         }
         @Override public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
@@ -174,8 +186,9 @@ public final class DependencyTypes {
             };
         }
         String text() {
+            String constants = enumConstants == null ? "" : String.join(", ", enumConstants) + ";\n";
             return (packageName.isEmpty() ? "" : "package " + packageName + ";\n") + String.join("\n", annotations)
-                + "\n" + declaration + " {\n" + String.join("\n", members) + "\n}";
+                + "\n" + declaration + " {\n" + constants + String.join("\n", members) + "\n}";
         }
     }
 }

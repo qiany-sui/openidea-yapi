@@ -51,6 +51,12 @@ pub struct MethodRaw {
 }
 
 #[derive(Debug, Clone)]
+pub struct EnumBody {
+    pub constants: Vec<(String, Vec<Ann>)>,
+    pub member_anns: Vec<Ann>,
+}
+
+#[derive(Debug, Clone)]
 pub struct JavaClass {
     pub name: String,
     /// 包内的类型路径，保留外部类以区分同名成员类型。
@@ -58,9 +64,9 @@ pub struct JavaClass {
     /// 原始类型声明，用于拒绝不支持的继承并解析泛型参数。
     pub declaration: String,
     pub incomplete: bool,
-    /// "class" | "interface" | "enum" | "record" (diagnostics; not yet used by exporters)
-    #[allow(dead_code)]
+    /// "class" | "interface" | "enum" | "record"
     pub kind: String,
+    pub enum_body: Option<EnumBody>,
     pub anns: Vec<Ann>,
     pub javadoc: Option<Javadoc>,
     pub fields: Vec<FieldRaw>,
@@ -238,7 +244,7 @@ impl JavaFile {
                             scan.push(' ');
                             scan.push(' ');
                             i += 2;
-                        } else if c == '"' || c == '\'' {
+                        } else if (state == 3 && c == '"') || (state == 4 && c == '\'') {
                             scan.push(c);
                             i += 1;
                             state = 0;
@@ -370,6 +376,7 @@ impl JavaFile {
             declaration: code[kw..body_open].iter().collect(),
             incomplete: false,
             kind: kind.to_string(),
+            enum_body: None,
             anns,
             javadoc,
             fields: Vec::new(),
@@ -412,6 +419,16 @@ impl JavaFile {
 
         // Walk the class body.
         let mut j = body_open + 1;
+        if kind == "enum" {
+            // 分号前是常量列表，不能把带参数的常量当作方法或多字段声明。
+            if let Some((body, next)) = self.parse_enum_constants(j, body_close) {
+                cls.enum_body = Some(body);
+                j = next;
+            } else {
+                cls.incomplete = true;
+                j = body_close;
+            }
+        }
         let mut stmt_start = j;
         let mut depth = 0i32;
         let mut paren = 0i32;
@@ -443,6 +460,12 @@ impl JavaFile {
                                 stmt_start = j;
                                 continue;
                             }
+                        } else if let Some(body) = &mut cls.enum_body {
+                            body.member_anns
+                                .extend(collect_annotations_range(s, &code, stmt_start, j));
+                            j = match_forward(s, j, '{', '}')? + 1;
+                            stmt_start = j;
+                            continue;
                         } else if has_paren && !init_before_paren {
                             // method
                             if let Some(m) = self.parse_method(stmt_start, j, s, &code) {
@@ -474,7 +497,13 @@ impl JavaFile {
                 }
                 ';' => {
                     if depth == 0 && paren == 0 {
-                        self.parse_field(stmt_start, j, s, &code, &mut cls);
+                        if let Some(body) = &mut cls.enum_body {
+                            // 字段和抽象方法不参与枚举取值，只检查会改变 JSON 表示的注解。
+                            body.member_anns
+                                .extend(collect_annotations_range(s, &code, stmt_start, j));
+                        } else {
+                            self.parse_field(stmt_start, j, s, &code, &mut cls);
+                        }
                         j += 1;
                         stmt_start = j;
                         continue;
@@ -494,6 +523,49 @@ impl JavaFile {
         }
         self.classes.push(cls);
         Some(body_close + 1)
+    }
+
+    fn parse_enum_constants(&self, start: usize, end: usize) -> Option<(EnumBody, usize)> {
+        let s = &self.scan[..end];
+        let mut body = EnumBody {
+            constants: Vec::new(),
+            member_anns: Vec::new(),
+        };
+        let mut i = skip_space(s, start);
+        while i < end && s[i] != ';' {
+            let mut anns = Vec::new();
+            while s.get(i) == Some(&'@') {
+                let (ann, next) = annotation_at(s, &self.code, i)?;
+                anns.push(ann);
+                i = skip_space(s, next);
+            }
+            let begin = i;
+            if !is_id(*s.get(i)?) || s[i].is_ascii_digit() {
+                return None;
+            }
+            while i < end && is_id(s[i]) {
+                i += 1;
+            }
+            let name = s[begin..i].iter().collect();
+            i = skip_space(s, i);
+            if s.get(i) == Some(&'(') {
+                i = skip_space(s, match_forward(s, i, '(', ')')? + 1);
+            }
+            if s.get(i) == Some(&'{') {
+                let close = match_forward(s, i, '{', '}')?;
+                // 常量实现中的方法注解不能当作常量自身的重命名。
+                body.member_anns
+                    .extend(collect_annotations_range(s, &self.code, i, close));
+                i = skip_space(s, close + 1);
+            }
+            body.constants.push((name, anns));
+            match s.get(i) {
+                None | Some(';') => break,
+                Some(',') => i = skip_space(s, i + 1),
+                _ => return None,
+            }
+        }
+        Some((body, if i < end { i + 1 } else { i }))
     }
 
     fn find_type_keyword(&self, stmt_start: usize, brace: usize) -> Option<usize> {
@@ -875,40 +947,42 @@ pub fn collect_annotations(s: &[char], code: &[char], pos: usize) -> Vec<Ann> {
     collect_annotations_range(s, code, start, pos)
 }
 
+fn skip_space(s: &[char], mut i: usize) -> usize {
+    while i < s.len() && s[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn annotation_at(s: &[char], code: &[char], i: usize) -> Option<(Ann, usize)> {
+    if s.get(i) != Some(&'@') || !is_id(*s.get(i + 1)?) {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < s.len() && (is_id(s[j]) || s[j] == '.') {
+        j += 1;
+    }
+    let qualified: String = s[i + 1..j].iter().collect();
+    let name = qualified.rsplit('.').next()?.to_owned();
+    let k = skip_space(s, j);
+    let args = if s.get(k) == Some(&'(') {
+        let close = match_forward(s, k, '(', ')')?;
+        j = close + 1;
+        code[k + 1..close].iter().collect()
+    } else {
+        String::new()
+    };
+    Some((Ann { name, args }, j))
+}
+
 /// All `@Name(...)`/`@Name` annotations contained in [a, b).
 pub fn collect_annotations_range(s: &[char], code: &[char], a: usize, b: usize) -> Vec<Ann> {
     let mut anns = Vec::new();
     let mut i = a;
     while i < b {
-        if s[i] == '@' && i + 1 < b && is_id(s[i + 1]) {
-            let mut j = i + 1;
-            while j < b && (is_id(s[j]) || s[j] == '.') {
-                j += 1;
-            }
-            let qualified: String = s[i + 1..j].iter().collect();
-            let name = qualified
-                .rsplit('.')
-                .next()
-                .unwrap_or(&qualified)
-                .to_owned();
-            let mut k = j;
-            while k < b && s[k].is_whitespace() {
-                k += 1;
-            }
-            let args = if k < b && s[k] == '(' {
-                if let Some(close) = match_forward(s, k, '(', ')') {
-                    let text: String = code[k + 1..close].iter().collect();
-                    i = close + 1;
-                    text
-                } else {
-                    i = j;
-                    String::new()
-                }
-            } else {
-                i = j;
-                String::new()
-            };
-            anns.push(Ann { name, args });
+        if let Some((ann, next)) = annotation_at(&s[..b], code, i) {
+            anns.push(ann);
+            i = next;
         } else {
             i += 1;
         }

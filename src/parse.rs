@@ -185,6 +185,47 @@ fn resolve<'a>(
     }
 }
 
+fn enum_schema(base: &str, cls: &JavaClass) -> Result<Value, String> {
+    let body = cls
+        .enum_body
+        .as_ref()
+        .filter(|body| !body.constants.is_empty())
+        .ok_or_else(|| format!("枚举 {base} 的常量无法完整解析"))?;
+    // 不执行构造器或 getter，也不能把自定义序列化误报为常量名。
+    for ann in cls.anns.iter().chain(&body.member_anns) {
+        if ann.name.starts_with("Json") && ann.name != "JsonInclude" {
+            return Err(format!("枚举 {base} 使用暂不支持的 @{}", ann.name));
+        }
+    }
+    let mut values = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (name, anns) in &body.constants {
+        let mut value = name.clone();
+        for ann in anns.iter().filter(|a| a.name.starts_with("Json")) {
+            if ann.name != "JsonProperty" {
+                return Err(format!("枚举 {base}.{name} 使用暂不支持的 @{}", ann.name));
+            }
+            // Jackson 对枚举常量保留 @JsonProperty 的空名称，包括注解默认值。
+            if ann.args.trim().is_empty() {
+                value.clear();
+                continue;
+            }
+            let raw = java::ann_attr_raw(ann, "value").unwrap_or_else(|| ann.args.trim().into());
+            if !literal(&raw) || java::split_args(&ann.args).len() != 1 {
+                return Err(format!(
+                    "枚举 {base}.{name} 的 @JsonProperty 仅支持字面量名称"
+                ));
+            }
+            value = raw[1..raw.len() - 1].into();
+        }
+        if !seen.insert(value.clone()) {
+            return Err(format!("枚举 {base}.{name} 的 JSON 取值重复"));
+        }
+        values.push(value);
+    }
+    Ok(json!({"type":"string", "enum":values}))
+}
+
 fn schema(
     ty: &str,
     context: &Source,
@@ -247,6 +288,12 @@ fn schema(
         );
     }
     let (file, cls) = resolve(base, context, scope, files)?;
+    if cls.kind == "enum" {
+        if !args.is_empty() {
+            return Err(format!("枚举 {base} 不能带泛型参数"));
+        }
+        return enum_schema(base, cls);
+    }
     if cls.incomplete {
         return Err(format!("类型 {base} 有无法完整解析的字段声明"));
     }
@@ -829,37 +876,15 @@ fn analyze_sources(
                         response_schema,
                     };
                     for p in ep.params {
-                        if p.location == "object" {
-                            if matches!(
+                        if p.location == "object"
+                            && matches!(
                                 p.java_type.rsplit('.').next().unwrap_or(""),
                                 "HttpServletRequest"
                                     | "HttpServletResponse"
                                     | "BindingResult"
                                     | "Principal"
-                            ) {
-                                continue;
-                            }
-                            let s = schema(
-                                &p.java_type,
-                                file,
-                                &cls.qualified_name,
-                                files,
-                                &BTreeMap::new(),
-                                &mut vec![],
-                                false,
-                            )?;
-                            let props = s["properties"]
-                                .as_object()
-                                .ok_or("对象参数不是可展开 DTO")?;
-                            for (name, f) in props {
-                                if !matches!(
-                                    f["type"].as_str(),
-                                    Some("string" | "integer" | "number" | "boolean")
-                                ) {
-                                    return Err(format!("复杂查询参数 {name} 暂不支持"));
-                                }
-                                api.query.push(json!({"name":name,"desc":f["description"].as_str().unwrap_or(""),"required":if s["required"].as_array().is_some_and(|a|a.contains(&json!(name))){"1"}else{"0"}}));
-                            }
+                            )
+                        {
                             continue;
                         }
                         let shape = schema(
@@ -871,6 +896,22 @@ fn analyze_sources(
                             &mut vec![],
                             false,
                         )?;
+                        // 未标注的枚举只有解析出类型后才能识别为简单查询参数。
+                        if p.location == "object" && shape.get("enum").is_none() {
+                            let props = shape["properties"]
+                                .as_object()
+                                .ok_or("对象参数不是可展开 DTO")?;
+                            for (name, f) in props {
+                                if !matches!(
+                                    f["type"].as_str(),
+                                    Some("string" | "integer" | "number" | "boolean")
+                                ) {
+                                    return Err(format!("复杂查询参数 {name} 暂不支持"));
+                                }
+                                api.query.push(json!({"name":name,"desc":f["description"].as_str().unwrap_or(""),"required":if shape["required"].as_array().is_some_and(|a|a.contains(&json!(name))){"1"}else{"0"}}));
+                            }
+                            continue;
+                        }
                         if shape["type"] == "object"
                             || (shape["type"] == "array"
                                 && matches!(
@@ -882,7 +923,7 @@ fn analyze_sources(
                         }
                         let v = json!({"name":p.name,"desc":p.desc,"required":if p.required {"1"}else{"0"},"example":p.default.unwrap_or_default()});
                         match p.location.as_str() {
-                            "query" => api.query.push(v),
+                            "query" | "object" => api.query.push(v),
                             "path" => api.path_params.push(v),
                             "header" => api.headers.push(v),
                             _ => return Err("无法识别参数类型".into()),

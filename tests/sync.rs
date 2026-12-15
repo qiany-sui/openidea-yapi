@@ -183,6 +183,36 @@ fn json_format_schema_syncs_updates_and_remains_idempotent() {
 }
 
 #[test]
+fn issue_9_enum_changes_update_both_schemas_and_keep_the_interface_id() {
+    let mut server = Server::default();
+    for (constants, action, values) in [
+        ("PERSON, COMPANY", "新增", json!(["PERSON", "COMPANY"])),
+        ("PERSON, TEAM", "更新", json!(["PERSON", "TEAM"])),
+    ] {
+        let source = format!(
+            r#"@RestController class Demo {{
+                @PostMapping("/recipients") public RecipientType save(@RequestBody RecipientType type) {{ return type; }}
+            }} enum RecipientType {{ {constants}; }}"#
+        );
+        let apis = parse::analyze(&[("Demo.java".into(), source)], &["Demo.java".into()]).unwrap();
+        let plan = preview(&mut server, &apis).unwrap();
+        assert_eq!(plan.items[0].action, action);
+        execute(&mut server, &plan, &[0]).unwrap();
+        assert_eq!(server.interfaces.len(), 1);
+        assert_eq!(server.interfaces[0]["_id"], 10);
+        for body in ["req_body_other", "res_body"] {
+            let schema: Value =
+                serde_json::from_str(server.interfaces[0][body].as_str().unwrap()).unwrap();
+            assert_eq!(schema, json!({"type":"string","enum":values}));
+        }
+        let retry = preview(&mut server, &apis).unwrap();
+        assert_eq!(retry.items[0].action, "未变化");
+        execute(&mut server, &retry, &[0]).unwrap();
+    }
+    assert_eq!(server.writes.len(), 2);
+}
+
+#[test]
 fn issue_7_reported_dto_syncs_updates_and_remains_idempotent() {
     let mut server = Server::default();
     for (pattern, action) in [("yyyy-MM-dd", "新增"), ("yyyy/MM/dd", "更新")] {
