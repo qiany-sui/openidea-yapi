@@ -48,6 +48,7 @@ pub struct MethodRaw {
     pub params_text: String,
     pub anns: Vec<Ann>,
     pub javadoc: Option<Javadoc>,
+    pub leading_comment: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -690,21 +691,34 @@ impl JavaFile {
     ) -> Option<MethodRaw> {
         // locate the real parameter '(' skipping annotation blocks like @Foo("x")
         let mut open_off = None;
+        let mut javadoc = None;
+        let mut leading_comment = None;
+        let mut anns = Vec::new();
+        let mut leading = true;
         let mut i = header_start;
         while i < brace {
-            if s[i] == '@' {
-                i += 1;
-                while i < brace && (is_id(s[i]) || s[i] == '.') {
-                    i += 1;
+            let start = i;
+            i = skip_space(s, i);
+            if i >= brace {
+                break;
+            }
+            // 只在声明开头和前置注解之间取注释，不能把注解实参或方法参数的说明当作标题。
+            if leading && start < i {
+                let first = self.comments.partition_point(|c| c.start < start);
+                let last = self.comments.partition_point(|c| c.end <= i);
+                let comments = &self.comments[first..last];
+                if let Some(doc) = comments.iter().rev().find(|c| c.javadoc) {
+                    javadoc = Some(&doc.text);
+                } else if let Some(text) = self.leading_comment(comments, i) {
+                    leading_comment = Some(text);
                 }
-                while i < brace && s[i].is_whitespace() {
-                    i += 1;
-                }
-                if i < brace && s[i] == '(' {
-                    i = match_forward(s, i, '(', ')')? + 1;
-                }
+            }
+            if let Some((ann, next)) = annotation_at(&s[..brace], code, i) {
+                anns.push(ann);
+                i = next;
                 continue;
             }
+            leading = false;
             if s[i] == '(' {
                 open_off = Some(i);
                 break;
@@ -779,8 +793,8 @@ impl JavaFile {
             .collect::<Vec<_>>()
             .join(" ");
         let header: String = s[header_start..k].iter().collect();
-        let anns = collect_annotations_range(s, code, header_start, open_off);
-        let javadoc = self.javadoc_in_span(header_start, brace);
+        let mapped = anns.iter().any(|a| a.name.ends_with("Mapping"));
+        let javadoc = javadoc.map(|text| parse_doc(text, mapped));
         Some(MethodRaw {
             is_public: header.split_whitespace().any(|w| w == "public"),
             is_static: header.split_whitespace().any(|w| w == "static"),
@@ -789,7 +803,37 @@ impl JavaFile {
             params_text,
             anns,
             javadoc,
+            leading_comment,
         })
+    }
+
+    fn leading_comment(&self, comments: &[Comment], mut end: usize) -> Option<String> {
+        let mut lines = Vec::new();
+        for c in comments.iter().rev() {
+            let gap = &self.scan[c.end..end];
+            if gap.iter().filter(|&&ch| ch == '\n').count() > 1 {
+                break;
+            }
+            // 排除上一字段、方法或注解同行的尾注。
+            let previous = self.scan[..c.start]
+                .iter()
+                .rev()
+                .find(|&&ch| ch == '\n' || !ch.is_whitespace());
+            if !matches!(previous, None | Some('\n' | '{')) {
+                break;
+            }
+            if let Some(line) = c.text.strip_prefix("//") {
+                lines.push(line.trim());
+                end = c.start;
+            } else if lines.is_empty() {
+                let text = c.text.strip_prefix("/*")?.strip_suffix("*/")?;
+                return Some(parse_doc(text, true).desc);
+            } else {
+                break;
+            }
+        }
+        lines.reverse();
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     /// Last javadoc comment before `pos` such that only whitespace/annotations sit between.
@@ -1010,6 +1054,10 @@ pub fn is_keyword(w: &str) -> bool {
 
 /// Parses a `/** ... */` comment into description / @param / @return.
 pub fn parse_javadoc(text: &str) -> Javadoc {
+    parse_doc(text, false)
+}
+
+fn parse_doc(text: &str, method: bool) -> Javadoc {
     let mut body = String::new();
     for line in text.lines() {
         let mut l = line.trim();
@@ -1026,7 +1074,14 @@ pub fn parse_javadoc(text: &str) -> Javadoc {
     let mut jd = Javadoc::default();
     let mut cur_tag: Option<String> = None;
     for line in body.lines() {
-        let l = line.trim();
+        let mut l = line.trim();
+        if method && let Some(tag) = l.strip_prefix('@') {
+            let name = tag.split([' ', '\t', ':', '：']).next().unwrap_or("");
+            if name.eq_ignore_ascii_case("description") {
+                l = tag[name.len()..].trim_start_matches([' ', '\t', ':', '：']);
+                cur_tag = None;
+            }
+        }
         if let Some(rest) = l.strip_prefix('@') {
             let mut parts = rest.splitn(2, char::is_whitespace);
             let tag = parts.next().unwrap_or("").to_string();
@@ -1049,7 +1104,7 @@ pub fn parse_javadoc(text: &str) -> Javadoc {
             match cur_tag.as_deref() {
                 None => {
                     if !jd.desc.is_empty() {
-                        jd.desc.push(' ');
+                        jd.desc.push(if method { '\n' } else { ' ' });
                     }
                     jd.desc.push_str(l);
                 }

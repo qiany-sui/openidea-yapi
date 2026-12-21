@@ -275,32 +275,33 @@ pub fn parse_endpoints(cls: &JavaClass, m: &MethodRaw) -> Vec<Endpoint> {
     let path = join_path(&base_path(cls), &sub_path);
 
     let jd = m.javadoc.as_ref();
-    let summary = jd
-        .map(|j| j.desc.lines().next().unwrap_or("").trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            // @ApiOperation / @Operation fallback
-            for a in &m.anns {
-                if (a.name == "ApiOperation" || a.name == "Operation")
-                    && let Some(v) = ann_path(a)
-                {
-                    return Some(v);
-                }
-            }
-            None
-        })
-        .unwrap_or_else(|| m.name.clone());
-    let description = jd
-        .map(|j| {
-            j.desc
-                .lines()
-                .skip(1)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .trim()
-                .to_string()
-        })
-        .unwrap_or_default();
+    let annotated = m.anns.iter().find_map(|a| match a.name.as_str() {
+        "Operation" => crate::java::ann_string(a, "summary"),
+        "ApiOperation" if a.args.trim_start().starts_with('"') => {
+            crate::java::first_string(&a.args)
+        }
+        "ApiOperation" => crate::java::ann_string(a, "value"),
+        _ => None,
+    });
+    let fallback = m.anns.iter().find_map(|a| match a.name.as_str() {
+        "Operation" => crate::java::ann_string(a, "description"),
+        "ApiOperation" => crate::java::ann_string(a, "notes"),
+        _ => None,
+    });
+    let doc = [
+        jd.map(|j| j.desc.as_str()),
+        annotated.as_deref(),
+        m.leading_comment.as_deref(),
+        fallback.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty())
+    .unwrap_or(&m.name);
+    let (title, details) = doc.split_once('\n').unwrap_or((doc, ""));
+    let summary = title.trim().to_string();
+    let description = details.trim().to_string();
 
     let mut ep = Endpoint {
         method: methods[0].clone(),

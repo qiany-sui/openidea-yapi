@@ -148,8 +148,10 @@ fn payload(api: &Api, old: Option<&Value>) -> Value {
     p
 }
 
+pub(crate) const MAX_APIS: usize = 200;
+
 pub fn preview(t: &mut impl Transport, apis: &[Api]) -> Result<Plan, String> {
-    if apis.is_empty() || apis.len() > 200 {
+    if apis.is_empty() || apis.len() > MAX_APIS {
         return Err("每次请选择 1～200 个接口".into());
     }
     let project = t.call("GET", "/api/project/get", json!({}))?;

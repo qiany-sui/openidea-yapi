@@ -2,18 +2,25 @@
 <html lang="zh-CN"><meta charset="utf-8"><title>Java YApi Sync</title>
 <style>
 *{box-sizing:border-box}body{margin:0;padding:16px;color:var(--openidea-fg);font:var(--openidea-font-size)/1.6 var(--openidea-font-ui)}h1{font-size:18px;margin:0 0 4px}p{margin:4px 0 14px;color:var(--openidea-fg-muted)}label{display:block;margin:10px 0 4px}input[type=url],input[type=password],input[type=text]{width:100%;padding:8px;border:1px solid var(--openidea-border);background:var(--openidea-bg-input);color:var(--openidea-fg);border-radius:4px}button{border:1px solid var(--openidea-border);padding:7px 12px;border-radius:4px;cursor:pointer;color:var(--openidea-fg);background:var(--openidea-bg-elevated)}button.primary{background:var(--openidea-accent);color:var(--openidea-fg-on-accent)}button:disabled{opacity:.5;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid var(--openidea-focus-ring)}.buttons{display:flex;gap:8px;margin:14px 0;flex-wrap:wrap}#status{white-space:pre-wrap;padding:10px;border:1px solid var(--openidea-border);border-radius:4px}#files{overflow-wrap:anywhere}.row{display:flex;gap:10px;padding:8px 0;border-bottom:1px solid var(--openidea-border)}.row label{margin:0;flex:1}small{display:block;color:var(--openidea-fg-muted)}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--openidea-bg-input);padding:10px;font-family:var(--openidea-font-mono)}details{margin:8px 0}#preview{margin-top:18px}.target{font-weight:600}
+[hidden]{display:none!important}#files{white-space:pre-wrap}.row label,.target,#status{overflow-wrap:anywhere}
 </style>
-<h1>Java YApi Sync</h1><p>从选中的 Java Spring MVC Controller 生成接口文档，预览后同步。</p>
+<h1>Java YApi Sync</h1><p>选择 Java 文件或目录，预览 Spring MVC 接口后勾选同步。目录会包含所有子目录。</p>
 <div id="files"></div>
 <label for="base">YApi 服务地址</label><input id="base" type="url" placeholder="http://yapi.intranet:3000" autocomplete="off">
 <label for="token">项目 token</label><input id="token" type="password" placeholder="在 YApi 项目 → 设置 → token 中获取" autocomplete="off">
-<small>token 仅用于当前插件会话，不保存到磁盘。重启或会话失效后需重新输入。</small>
+<small id="tokenHint">默认仅在当前插件会话中使用。</small>
+<label id="rememberRow"><input id="remember" type="checkbox"> <span id="rememberLabel">在本机加密保存 token</span></label>
+<div id="passwordRow" hidden>
+<label id="passwordLabel" for="passphrase">解锁口令</label>
+<input id="passphrase" type="password" autocomplete="off" aria-describedby="passwordHint">
+<small id="passwordHint">建议使用独立的长口令。插件不会保存口令，忘记后需重新输入项目 token。</small>
+</div>
 <details><summary>Maven 依赖解析设置（可选）</summary>
 <small>外部类型需授权 Java 17+ 和 Maven。默认使用 Maven 的本机设置与已下载依赖；Gradle 暂不支持。</small>
 <label for="settings">Maven settings.xml 路径</label><input id="settings" type="text" placeholder="留空使用 Maven 默认设置" autocomplete="off">
 <label for="repository">Maven 本地仓库路径</label><input id="repository" type="text" placeholder="留空从 Maven 设置读取" autocomplete="off">
 </details>
-<div class="buttons"><button id="load" class="primary">生成同步预览</button><button id="forget">清除会话 token</button></div>
+<div class="buttons"><button id="load" class="primary">生成同步预览</button><button id="forget" hidden>清除会话 token</button><button id="deleteSaved" hidden>删除本机加密 token</button></div>
 <div id="status" role="status" aria-live="polite">正在读取项目…</div>
 <section id="preview" hidden><div id="target" class="target"></div><div id="items"></div>
 <div class="buttons"><button id="sync" class="primary">同步选中接口…</button><button id="cancel">取消预览</button></div>
@@ -22,15 +29,34 @@
 const $=id=>document.getElementById(id);
 let state={},busy=false;
 function invalidate(){$('preview').hidden=true;state.plan=null;}
-function send(data){if(busy)return;busy=true;for(const id of ['load','forget','sync'])$(id).disabled=true;$('status').textContent='正在处理…';openidea.postMessage(JSON.stringify(data));}
+function clearInputs(){$('token').value='';$('passphrase').value='';$('remember').checked=false;}
+function showCredentials(){
+ const same=$('base').value.trim().replace(/\/+$/,'')===state.base;
+ const saved=same&&state.hasSavedToken,session=same&&state.hasToken;
+ const unlock=saved&&!session&&!$('token').value;
+ $('token').placeholder=session?'留空复用会话 token':unlock?'留空并输入口令，或输入新 token':'输入 YApi 项目 token';
+ $('rememberRow').hidden=unlock;
+ $('rememberLabel').textContent=saved?'更新本机加密 token 或口令':'在本机加密保存 token';
+ if(unlock)$('remember').checked=false;
+ const save=$('remember').checked;
+ $('passwordRow').hidden=!save&&!unlock;
+ $('passwordLabel').textContent=save?'设置本机解锁口令':'输入本机解锁口令';
+ $('tokenHint').textContent=save?(saved?'预览成功后将替换此项目和地址的加密 token。':'预览成功后加密保存，重启后用口令解锁。'):
+  unlock?'此项目和地址的 token 已加密保存，等待解锁。':
+  saved?'本机已有加密 token。新输入的 token 默认仅用于当前会话。':'默认仅用于当前会话，重启后需重新输入。';
+ $('load').textContent=unlock?'解锁并预览':'生成同步预览';
+ $('forget').hidden=!session;
+ $('deleteSaved').hidden=!saved;
+}
+function send(data){if(busy)return;busy=true;for(const id of ['load','forget','deleteSaved','sync'])$(id).disabled=true;$('status').textContent='正在处理…';openidea.postMessage(JSON.stringify(data));}
 function render(raw){
- busy=false;for(const id of ['load','forget','sync'])$(id).disabled=false;
+ busy=false;for(const id of ['load','forget','deleteSaved','sync'])$(id).disabled=false;
  try{state=JSON.parse(raw);}catch{return;}
  $('base').value=state.base||'';
  $('settings').value=state.maven?.settings||'';
  $('repository').value=state.maven?.repository||'';
- $('token').placeholder=state.hasToken?'已提供 token；留空继续使用，输入新值可替换':'输入 YApi 项目 token';
- $('files').textContent=(state.selected||[]).join('\n')||'请先在 Controller 文件上执行「YApi：预览并同步」';
+ clearInputs();showCredentials();
+ $('files').textContent=(state.selected||[]).join('\n')||'请在 Controller 文件或目录上执行「YApi：预览并同步」';
  $('status').textContent=state.status||'等待选择 Controller';
  $('preview').hidden=!state.plan;$('items').replaceChildren();
  if(!state.plan)return;
@@ -46,10 +72,19 @@ function render(raw){
  });
 }
 openidea.onMessage(render);
-$('load').onclick=()=>{const token=$('token').value;$('token').value='';send({action:'preview',base:$('base').value,token,maven:{settings:$('settings').value.trim(),repository:$('repository').value.trim()}});};
+$('load').onclick=()=>{
+ if(!$('passwordRow').hidden&&!$('passphrase').value.trim()){$('status').textContent='请填写本机解锁口令。';$('passphrase').focus();return;}
+ const token=$('token').value,remember=$('remember').checked,passphrase=$('passwordRow').hidden?'':$('passphrase').value;
+ clearInputs();
+ send({action:'preview',base:$('base').value,token,remember,passphrase,maven:{settings:$('settings').value.trim(),repository:$('repository').value.trim()}});
+};
 $('sync').onclick=()=>send({action:'sync',nonce:state.nonce,selected:[...document.querySelectorAll('[data-index]:checked')].map(e=>Number(e.dataset.index))});
-$('forget').onclick=()=>{$('token').value='';send({action:'forget'});};
+$('forget').onclick=()=>{clearInputs();send({action:'forget'});};
+$('deleteSaved').onclick=()=>{clearInputs();send({action:'delete_saved',base:$('base').value});};
 $('cancel').onclick=()=>{invalidate();$('status').textContent='已取消，没有写入。';};
-for(const id of ['base','token','settings','repository'])$(id).addEventListener('input',invalidate);
+$('base').oninput=()=>{clearInputs();showCredentials();invalidate();};
+$('token').oninput=()=>{if(!$('remember').checked)$('passphrase').value='';showCredentials();invalidate();};
+$('remember').oninput=()=>{$('passphrase').value='';showCredentials();invalidate();};
+for(const id of ['passphrase','settings','repository'])$(id).addEventListener('input',invalidate);
 send({action:'ready'});
 </script></html>

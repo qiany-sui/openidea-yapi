@@ -1,3 +1,4 @@
+mod credentials;
 pub mod dependencies;
 #[allow(dead_code)]
 mod java;

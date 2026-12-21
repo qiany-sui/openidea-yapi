@@ -61,6 +61,33 @@ fn docs() -> Vec<parse::Api> {
 }
 
 #[test]
+fn issue_10_comment_replaces_method_name_on_the_existing_interface() {
+    let controller = |comment: &str| {
+        let src = format!(
+            r#"@RestController class Demo {{
+            {comment}
+            @GetMapping("/hello") public String hello() {{return "";}}
+        }}"#
+        );
+        parse::analyze(&[("Demo.java".into(), src)], &["Demo.java".into()]).unwrap()
+    };
+    let mut s = Server::default();
+    let initial = preview(&mut s, &controller("")).unwrap();
+    execute(&mut s, &initial, &[0]).unwrap();
+    assert_eq!(s.interfaces[0]["title"], "hello");
+    s.interfaces[0]["markdown"] = json!("手工说明");
+    let revised = controller("// 问候用户");
+    let plan = preview(&mut s, &revised).unwrap();
+    assert_eq!(plan.items[0].title, "问候用户");
+    assert_eq!(plan.items[0].action, "更新");
+    execute(&mut s, &plan, &[0]).unwrap();
+    assert_eq!(s.interfaces.len(), 1);
+    assert_eq!(s.interfaces[0]["title"], "问候用户");
+    assert_eq!(s.interfaces[0]["markdown"], "手工说明");
+    assert_eq!(preview(&mut s, &revised).unwrap().items[0].action, "未变化");
+}
+
+#[test]
 fn preview_does_not_write_and_retry_is_idempotent() {
     let mut s = Server::default();
     let p = preview(&mut s, &docs()).unwrap();

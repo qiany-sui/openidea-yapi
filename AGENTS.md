@@ -7,7 +7,7 @@
 
 - Rust 2024；SDK/WIT 固定为官方 OpenIDEA v0.1.45，插件 API `^1.8`，不随意修改 vendor。
 - 使用官方命令、菜单、HTML 视图与进程授权。必需能力为 project.read/editor.read/storage/process:curl；外部类型解析可选 process:java/process:mvn。
-- token 只保存在当前 WASM 实例，按本地项目及目标地址隔离；不写磁盘、日志、命令参数或系统凭据库。
+- token 默认只保存在当前 WASM 实例。用户明确勾选且预览成功后，才允许将按本地项目和目标地址隔离的加密 token 写入插件私有存储。重启后须用口令解锁。明文 token、口令、派生密钥不得写入项目、持久化存储、日志或命令参数，不调用系统凭据库。
 - curl 通过 stdin 接收请求；不使用 shell、不跟随重定向、不关闭 TLS 校验。网络仅由明确的预览与同步命令触发。
 - Maven 离线解析当前 Controller 模块的依赖树，不执行 compile/package。Java 17+ 读取器随包分发，以 ASM 提取元数据，不加载或执行业务类。
 - 项目源码优先；动态 Object/Map 保留开放 schema，未知或不支持的结构明确报错，不猜测或生成部分文档。

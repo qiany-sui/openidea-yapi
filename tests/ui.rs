@@ -217,6 +217,136 @@ fn clear_session_token_invalidates_preview_without_external_tools() {
 }
 
 #[test]
+fn issue_10_saved_token_is_locked_after_restart_and_bound_to_project_and_server() {
+    use openidea_plugin::host::storage;
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "editor.read",
+        "storage",
+        "process:curl",
+    ]);
+    h.add_file("Demo.java", JAVA);
+    h.select_paths(&["/project/Demo.java"]);
+    h.on_process("curl", |_, stdin| {
+        let request = stdin.unwrap();
+        assert!(request.contains("token=sample-secret"));
+        assert!(!request.contains("fixture passphrase"));
+        let data = if request.contains("/api/project/get") {
+            json!({"_id":1,"name":"fixture"})
+        } else {
+            json!([])
+        };
+        Ok(ProcessOutput {
+            status: Some(0),
+            stdout: format!("{}\nOI_YAPI_STATUS:200", json!({"errcode":0,"data":data})),
+            stderr: String::new(),
+        })
+    });
+    let save = |base: &str| json!({"action":"preview","base":base,"token":"sample-secret","remember":true,"passphrase":"fixture passphrase"});
+    let unlock =
+        |base: &str, password: &str| json!({"action":"preview","base":base,"passphrase":password});
+    let base = "https://example.test/a";
+    let other = "https://example.test/b";
+    let mut p = YapiPlugin::default();
+    p.run_command("preview", &h.invocation(), None).unwrap();
+    event(&mut p, &h, save("https://EXAMPLE.test/a/"));
+    assert!(last(&h)["plan"].is_object(), "{}", last(&h)["status"]);
+    assert_eq!(last(&h)["hasSavedToken"], true);
+    let key_a = storage::keys("token.").unwrap().pop().unwrap();
+    let encrypted = storage::get(&key_a).unwrap().unwrap();
+    event(&mut p, &h, save(base));
+    assert_ne!(storage::get(&key_a).unwrap().unwrap(), encrypted);
+    drop(p);
+
+    let mut p = YapiPlugin::default();
+    p.run_command("preview", &h.invocation(), None).unwrap();
+    assert_eq!(last(&h)["hasToken"], false);
+    assert_eq!(last(&h)["hasSavedToken"], true);
+    let requests = h.process_runs().len();
+    for password in ["", "wrong passphrase"] {
+        event(&mut p, &h, unlock(base, password));
+        assert!(last(&h)["status"].as_str().unwrap().contains("口令"));
+        assert_eq!(last(&h)["hasToken"], false);
+        assert!(last(&h)["plan"].is_null());
+    }
+    event(&mut p, &h, unlock(other, "fixture passphrase"));
+    assert_eq!(last(&h)["hasSavedToken"], false);
+    assert_eq!(h.process_runs().len(), requests);
+    event(&mut p, &h, unlock(base, "fixture passphrase"));
+    assert!(last(&h)["plan"].is_object(), "{}", last(&h)["status"]);
+    event(&mut p, &h, json!({"action":"forget"}));
+    assert_eq!(last(&h)["hasToken"], false);
+    assert_eq!(last(&h)["hasSavedToken"], true);
+
+    event(&mut p, &h, save(other));
+    let key_b = storage::keys("token.")
+        .unwrap()
+        .into_iter()
+        .find(|k| k != &key_a)
+        .unwrap();
+    storage::set(&key_b, &encrypted).unwrap();
+    event(&mut p, &h, json!({"action":"forget"}));
+    let requests = h.process_runs().len();
+    event(&mut p, &h, unlock(other, "fixture passphrase"));
+    assert!(last(&h)["plan"].is_null());
+    assert_eq!(last(&h)["hasToken"], false);
+
+    h.set_project_root(Some("/other"));
+    h.select_paths(&["/other/Demo.java"]);
+    p.run_command("preview", &h.invocation(), None).unwrap();
+    event(&mut p, &h, unlock(base, "fixture passphrase"));
+    assert_eq!(last(&h)["hasSavedToken"], false);
+    assert_eq!(h.process_runs().len(), requests);
+    for secret in ["sample-secret", "fixture passphrase", "wrong passphrase"] {
+        assert!(!format!("{:?}", h.storage()).contains(secret));
+        assert!(!format!("{:?}", h.view_messages()).contains(secret));
+    }
+    assert!(!format!("{:?}", h.view_messages()).contains(&encrypted));
+
+    h.set_project_root(Some("/project"));
+    event(&mut p, &h, json!({"action":"delete_saved","base":other}));
+    assert!(storage::get(&key_b).unwrap().is_some());
+    h.answer_next_prompt(Some(&[]));
+    event(&mut p, &h, json!({"action":"delete_saved","base":other}));
+    assert!(storage::get(&key_b).unwrap().is_none());
+    assert!(storage::get(&key_a).unwrap().is_some());
+    assert_eq!(last(&h)["hasSavedToken"], false);
+    assert_eq!(last(&h)["hasToken"], false);
+    assert!(last(&h)["plan"].is_null());
+    assert_eq!(h.process_runs().len(), requests);
+}
+
+#[test]
+fn issue_10_empty_passphrase_or_failed_preview_never_saves_credentials() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "editor.read",
+        "storage",
+        "process:curl",
+    ]);
+    h.add_file("Demo.java", JAVA);
+    h.select_paths(&["/project/Demo.java"]);
+    let mut p = YapiPlugin::default();
+    p.run_command("preview", &h.invocation(), None).unwrap();
+    let mut save = json!({"action":"preview","base":"https://example.test","remember":true,"token":"sample-secret","passphrase":" "});
+    event(&mut p, &h, save.clone());
+    assert!(last(&h)["status"].as_str().unwrap().contains("口令"));
+    assert!(h.process_runs().is_empty());
+    h.on_process("curl", |_, _| {
+        Ok(ProcessOutput {
+            status: Some(0),
+            stdout: "{\"errcode\":1}\nOI_YAPI_STATUS:200".into(),
+            stderr: String::new(),
+        })
+    });
+    save["passphrase"] = json!("fixture passphrase");
+    event(&mut p, &h, save);
+    assert_eq!(h.process_runs().len(), 1);
+    assert!(h.storage().is_empty());
+    assert!(last(&h)["plan"].is_null());
+}
+
+#[test]
 fn recreated_instance_ignores_legacy_remember_configuration() {
     use openidea_plugin::host;
     use sha2::{Digest, Sha256};
@@ -277,6 +407,182 @@ fn large_project() -> MockHost {
         h.add_file(&format!("unrelated/Unused{i}.java"), "class Unused {}");
     }
     h
+}
+
+#[test]
+fn issue_10_directory_preview_deduplicates_and_rescans_before_sync() {
+    for large in [false, true] {
+        let h = if large {
+            large_project()
+        } else {
+            MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "storage",
+                "process:curl",
+            ])
+        };
+        h.add_dir("web");
+        h.add_dir("web/nested");
+        h.add_file("web/Demo.java", JAVA);
+        h.add_file("web/nested/Orders.java", "class Orders {}");
+        h.open_editor(
+            "/project/web/nested/Orders.java",
+            "java",
+            r#"package web; import data.Order;
+            @Controller class Orders {
+                // 查询订单
+                @GetMapping("/orders") public Order list() {return null;}
+            }"#,
+            &[],
+        );
+        h.add_file(
+            "data/Order.java",
+            "package data; class Order { String name; }",
+        );
+        h.add_file(
+            "web/OtherController.java",
+            "class OtherController {} class DTO {}",
+        );
+        h.add_file("web/Empty.java", "@RestController class Empty {}");
+        h.add_file("web/notes.md", "说明");
+        h.add_file("web2/Outside.java", JAVA);
+        h.select_paths(&[
+            "/project/web",
+            "/project/web/nested",
+            "/project/web/Demo.java",
+        ]);
+        let mut p = YapiPlugin::default();
+        p.run_command("preview", &h.invocation(), None).unwrap();
+        assert!(last(&h)["status"].as_str().unwrap().contains("2 个接口"));
+        assert!(h.process_runs().is_empty());
+        h.on_process("curl", |_, stdin| {
+            let data = if stdin.unwrap().contains("/api/project/get") {
+                json!({"_id":1,"name":"fixture"})
+            } else {
+                json!([])
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: format!("{}\nOI_YAPI_STATUS:200", json!({"errcode":0,"data":data})),
+                stderr: String::new(),
+            })
+        });
+        event(
+            &mut p,
+            &h,
+            json!({"action":"preview","base":"http://fixture","token":"fixture-token"}),
+        );
+        let view = last(&h);
+        let items = view["plan"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let orders = items.iter().find(|i| i["path"] == "/orders").unwrap();
+        assert_eq!(orders["payload"]["title"], "查询订单");
+        assert!(
+            orders["payload"]["res_body"]
+                .as_str()
+                .unwrap()
+                .contains("name")
+        );
+        let before = h.process_runs().len();
+        h.add_file(
+            "web/Added.java",
+            &JAVA.replace("Demo", "Added").replace("/hello", "/added"),
+        );
+        h.answer_next_prompt(Some(&[]));
+        event(
+            &mut p,
+            &h,
+            json!({"action":"sync","nonce":view["nonce"],"selected":[0]}),
+        );
+        assert!(last(&h)["status"].as_str().unwrap().contains("源码已变化"));
+        assert!(last(&h)["plan"].is_null());
+        assert_eq!(h.process_runs().len(), before);
+    }
+}
+
+#[test]
+fn issue_10_empty_invalid_and_conflicting_directories_never_start_sync() {
+    let h = MockHost::install();
+    h.add_dir("empty");
+    h.add_file("empty/Service.java", "class Service {}");
+    h.add_file("empty/README.md", "");
+    h.add_dir("web");
+    h.add_file("web/Demo.java", JAVA);
+    h.add_file("web/Duplicate.java", &JAVA.replace("Demo", "Duplicate"));
+    let mut p = YapiPlugin::default();
+    for (selection, expected) in [
+        ("/project/empty", "没有可同步"),
+        ("/project/empty/README.md", "Java"),
+        ("/project/web", "相同接口"),
+    ] {
+        h.select_paths(&[selection]);
+        let err = p.run_command("preview", &h.invocation(), None).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(last(&h)["plan"].is_null());
+    }
+    assert!(h.process_runs().is_empty());
+}
+
+#[test]
+fn issue_10_directory_does_not_skip_unsupported_inherited_routes() {
+    let h = MockHost::install();
+    h.add_dir("web");
+    h.add_file("web/Demo.java", JAVA);
+    h.add_file(
+        "web/Child.java",
+        "@RestController class Child extends Base {}",
+    );
+    h.select_paths(&["/project/web"]);
+    let mut p = YapiPlugin::default();
+    let err = p.run_command("preview", &h.invocation(), None).unwrap_err();
+    assert!(err.to_string().contains("继承映射"), "{err}");
+    assert!(last(&h)["plan"].is_null());
+    assert!(h.process_runs().is_empty());
+}
+
+#[test]
+fn issue_10_directory_limits_are_applied_before_network_access() {
+    let h = MockHost::install();
+    h.add_dir("web");
+    h.select_paths(&["/project/web"]);
+    let mut p = YapiPlugin::default();
+    for i in 0..201 {
+        h.add_file(
+            &format!("web/Demo{i}.java"),
+            &JAVA
+                .replace("Demo", &format!("Demo{i}"))
+                .replace("/hello", &format!("/hello{i}")),
+        );
+    }
+    let err = p.run_command("preview", &h.invocation(), None).unwrap_err();
+    assert!(err.to_string().contains("200"), "{err}");
+    assert!(h.process_runs().is_empty());
+}
+
+#[test]
+fn issue_10_large_directory_names_are_literal_and_not_globs() {
+    let h = large_project();
+    h.add_dir("web[1]");
+    h.add_file("web[1]/Demo.java", JAVA);
+    h.add_file("web222/Demo.java", JAVA);
+    h.add_file("web1/Demo.java", JAVA);
+    h.select_paths(&["/project/web[1]"]);
+    let mut p = YapiPlugin::default();
+    p.run_command("preview", &h.invocation(), None).unwrap();
+    assert!(last(&h)["status"].as_str().unwrap().contains("1 个接口"));
+    assert!(h.process_runs().is_empty());
+}
+
+#[test]
+fn issue_10_large_folder_is_not_silently_truncated() {
+    let h = large_project();
+    h.add_file("Web.java", JAVA);
+    h.select_paths(&["/project"]);
+    let mut p = YapiPlugin::default();
+    let err = p.run_command("preview", &h.invocation(), None).unwrap_err();
+    assert!(err.to_string().contains("5000"), "{err}");
+    assert!(h.process_runs().is_empty());
 }
 
 #[test]

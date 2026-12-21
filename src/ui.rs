@@ -1,18 +1,19 @@
 use crate::{
+    credentials,
     dependencies::{DependencyResolver, MavenConfig},
     parse,
     transport::{Client, normalize_base},
     yapi::{self, Plan},
 };
 use openidea_plugin::{
-    Error, Invocation, Plugin,
+    Error, FileKind, Invocation, Plugin,
     host::{self, Project},
     views::{Body, View, ViewEvent, Viewport, Views},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -47,29 +48,44 @@ fn config_key(root: &str) -> String {
         Sha256::digest(format!("{root}\0config").as_bytes())
     )
 }
-fn check_top_level_types(path: &str, text: &str) -> Result<(), Error> {
-    if parse::top_level_type_count(text) > 1 {
-        return Err(format!(
-            "大项目按需解析要求每个顶层类型使用独立文件，请拆分 {path} 中的多个顶层类型"
-        )
-        .into());
+
+fn directory_files(p: &Project, prefix: &str) -> Result<Vec<String>, Error> {
+    let root = format!("{}/", p.root()?.trim_end_matches('/'));
+    let relative = prefix.strip_prefix(&root).ok_or("所选目录不在当前项目内")?;
+    // 文件夹名里的 glob 字符不能改变选区，搜索后再按完整目录前缀过滤。
+    let pattern = relative.replace(['*', '?', '[', ']', '{', '}', '\\'], "?");
+    let mut found = p.find_files(&format!("{pattern}**/*.java"), 5001)?;
+    if found.len() > 5000 {
+        return Err("所选目录中的 Java 文件超过 5000 个，请选择较小的目录".into());
     }
-    Ok(())
+    found.retain(|path| path.starts_with(prefix));
+    Ok(found)
 }
+
 fn scan(p: &Project, selected: &[String], config: &MavenConfig) -> Result<Vec<parse::Api>, Error> {
     let task = host::begin_task("YApi：解析 Controller 与 DTO", true);
     if selected.is_empty() {
-        return Err("请在 Controller 文件上执行「YApi：预览并同步」".into());
+        return Err("请在 Controller 文件或目录上执行「YApi：预览并同步」".into());
     }
-    let mut paths = p.find_files("**/*.java", 5001)?;
+    let mut paths: BTreeSet<_> = p.find_files("**/*.java", 5001)?.into_iter().collect();
     // 小项目保留多顶层类/非标准文件名的解析兼容；大项目只读取接口用到的类型。
     let on_demand = paths.len() > 5000;
     if on_demand {
         paths.clear();
     }
+    let mut directories = BTreeSet::new();
+    let mut controllers = BTreeSet::new();
     for path in selected {
-        if !paths.contains(path) {
-            paths.push(path.clone());
+        if path.ends_with(".java") {
+            controllers.insert(path.clone());
+            paths.insert(path.clone());
+        } else if p.stat(path)?.kind == FileKind::Directory {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            if directories.insert(prefix.clone()) && on_demand {
+                paths.extend(directory_files(p, &prefix)?);
+            }
+        } else {
+            return Err("请选择 Java Controller 文件或目录".into());
         }
     }
     let mut total = 0;
@@ -96,60 +112,70 @@ fn scan(p: &Project, selected: &[String], config: &MavenConfig) -> Result<Vec<pa
         cache.insert(path.to_owned(), text.clone());
         Ok(text)
     };
-    let mut input = Vec::new();
+    let mut input = parse::Sources::default();
     for path in paths {
         let text = read(&path)?;
-        if on_demand {
-            check_top_level_types(&path, &text)?;
+        let file = parse::source(&path, &text);
+        if directories.iter().any(|dir| path.starts_with(dir)) && file.has_controller() {
+            controllers.insert(path.clone());
         }
-        input.push((path, text));
+        if on_demand {
+            if !controllers.contains(&path) {
+                continue;
+            }
+            file.check_top_level_types()?;
+        }
+        input.push(file);
+    }
+    if controllers.is_empty() {
+        return Err("所选目录中没有可同步的 Spring Controller 接口".into());
     }
     let mut apis = Vec::new();
-    for path in selected {
+    for path in &controllers {
+        if task.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let mut resolver = DependencyResolver::new(p, path, config);
-        apis.extend(parse::analyze_with_resolver(
-            &input,
-            std::slice::from_ref(path),
-            &mut |names| {
-                if task.is_cancelled() {
-                    return Err("解析已取消".into());
-                }
-                if on_demand {
-                    let mut candidates = std::collections::BTreeSet::new();
-                    for name in names {
-                        // 成员类型声明在外部类文件中，例如 dto.Outer.Inner 位于 Outer.java。
-                        for simple in name.rsplit('.') {
-                            let found = p
-                                .find_files(&format!("**/{simple}.java"), 5001)
-                                .map_err(|e| e.to_string())?;
-                            if found.len() > 5000 {
-                                return Err(format!(
-                                    "类型 {simple} 的候选源码超过 5000 个，请打开较小的模块"
-                                ));
-                            }
-                            candidates.extend(found);
+        apis.extend(input.analyze(std::slice::from_ref(path), &mut |names| {
+            if task.is_cancelled() {
+                return Err("解析已取消".into());
+            }
+            if on_demand {
+                let mut candidates = BTreeSet::new();
+                for name in names {
+                    // 成员类型声明在外部类文件中，例如 dto.Outer.Inner 位于 Outer.java。
+                    for simple in name.rsplit('.') {
+                        let found = p
+                            .find_files(&format!("**/{simple}.java"), 5001)
+                            .map_err(|e| e.to_string())?;
+                        if found.len() > 5000 {
+                            return Err(format!(
+                                "类型 {simple} 的候选源码超过 5000 个，请打开较小的模块"
+                            ));
                         }
-                    }
-                    let mut sources = Vec::new();
-                    for candidate in candidates {
-                        let text = read(&candidate).map_err(|e| e.to_string())?;
-                        if parse::declared_types(&text)
-                            .iter()
-                            .any(|name| names.contains(name))
-                        {
-                            check_top_level_types(&candidate, &text).map_err(|e| e.to_string())?;
-                            sources.push((candidate, text));
-                        }
-                    }
-                    if !sources.is_empty() {
-                        return Ok(sources);
+                        candidates.extend(found);
                     }
                 }
-                resolver.resolve(names)
-            },
-        )?);
+                let mut sources = Vec::new();
+                for candidate in candidates {
+                    let text = read(&candidate).map_err(|e| e.to_string())?;
+                    let file = parse::source(&candidate, &text);
+                    if file.declares_any(names) {
+                        file.check_top_level_types()?;
+                        sources.push((candidate, text));
+                    }
+                }
+                if !sources.is_empty() {
+                    return Ok(sources);
+                }
+            }
+            resolver.resolve(names)
+        })?);
+        if apis.len() > yapi::MAX_APIS {
+            return Err("所选接口超过 200 个，请减少文件或选择较小的目录".into());
+        }
     }
-    let mut identities = std::collections::BTreeSet::new();
+    let mut identities = BTreeSet::new();
     for api in &apis {
         if !identities.insert((&api.method, &api.path)) {
             return Err(
@@ -179,11 +205,13 @@ impl YapiPlugin {
     }
     fn publish(&mut self, root: &str) -> Result<(), Error> {
         let s = self.state(root)?;
+        let saved = !s.config.base.is_empty()
+            && host::storage::get(&credentials::key(root, &s.config.base))?.is_some();
         host::post_view_message(
             "sync",
             &json!({
                 "base":s.config.base,"maven":s.config.maven,"selected":s.selected,
-                "hasToken":!s.token.is_empty(),
+                "hasToken":!s.token.is_empty(),"hasSavedToken":saved,
                 "nonce":s.nonce,"plan":s.plan,"status":s.status
             })
             .to_string(),
@@ -199,6 +227,10 @@ impl YapiPlugin {
             #[serde(default)]
             token: String,
             #[serde(default)]
+            remember: bool,
+            #[serde(default)]
+            passphrase: String,
+            #[serde(default)]
             maven: Option<MavenConfig>,
             #[serde(default)]
             nonce: u64,
@@ -207,6 +239,7 @@ impl YapiPlugin {
         }
         let mut msg: Message = serde_json::from_str(raw).map_err(|_| "无效的 YApi 操作")?;
         let supplied = Zeroizing::new(std::mem::take(&mut msg.token));
+        let passphrase = Zeroizing::new(std::mem::take(&mut msg.passphrase));
         let (p, root) = project(ctx)?;
         if msg.action == "ready" {
             return self.publish(&root);
@@ -225,9 +258,15 @@ impl YapiPlugin {
             if let Some(maven) = msg.maven {
                 state.config.maven = maven;
             }
+            let key = credentials::key(&root, &state.config.base);
+            if msg.remember && passphrase.trim().is_empty() {
+                return Err("请设置本机解锁口令，或取消勾选加密保存".into());
+            }
             if !supplied.is_empty() {
                 crate::transport::validate_token(&supplied)?;
                 state.token = supplied;
+            } else if state.token.is_empty() {
+                state.token = credentials::unlock(&key, &passphrase)?;
             }
             if state.selected.is_empty()
                 && let Some(editor) = ctx.editor()
@@ -242,12 +281,19 @@ impl YapiPlugin {
                 &config_key(&root),
                 &serde_json::to_string(&state.config).map_err(|_| "无法保存配置")?,
             )?;
+            // 预览成功后才替换已保存的凭据，避免输错 token 覆盖可用密文。
+            if msg.remember {
+                credentials::save(&key, &state.token, &passphrase)?;
+            }
             state.status = format!(
-                "已预览 {} 个接口；目标项目：{}（{}）",
+                "已预览 {} 个接口。目标项目为 {}（{}）",
                 plan.items.len(),
                 plan.project_name,
                 plan.project_id
             );
+            if msg.remember {
+                state.status.push_str("\n已在本机加密保存 token。");
+            }
             state.plan = Some(plan);
         } else if msg.action == "sync" {
             let state = self.state(&root)?;
@@ -278,11 +324,28 @@ impl YapiPlugin {
             }
             let mut client = Client::new(&state.config.base, &state.token)?;
             state.status = yapi::execute(&mut client, &plan, &msg.selected)?;
+        } else if msg.action == "delete_saved" {
+            let state = self.state(&root)?;
+            let base = normalize_base(&msg.base)?;
+            if state.config.base != base {
+                return Err("服务地址已变化，请重新核对后删除".into());
+            }
+            if host::confirm(
+                "删除本机加密 token",
+                &format!(
+                    "删除当前项目在 {base} 的加密 token，并清除会话 token？此操作不会撤销 YApi 服务端的 token。"
+                ),
+            )? {
+                host::storage::delete(&credentials::key(&root, &base))?;
+                state.token = Zeroizing::new(String::new());
+                state.plan = None;
+                state.status = "已删除当前项目和服务地址的本机加密 token".into();
+            }
         } else if msg.action == "forget" {
             let state = self.state(&root)?;
             state.token = Zeroizing::new(String::new());
             state.plan = None;
-            state.status = "已清除当前项目的会话 token，请重新输入后预览".into();
+            state.status = "已清除会话 token，请重新输入 token 或解锁后预览".into();
         } else {
             return Err("未知的 YApi 操作".into());
         }
@@ -312,14 +375,10 @@ impl Plugin for YapiPlugin {
         s.status = "正在解析所选 Controller…".into();
         host::reveal_view("sync")?;
         self.publish(&root)?;
-        let result = if selected.is_empty() || selected.iter().any(|s| !s.ends_with(".java")) {
-            Err("请选择 Java Controller 文件（不支持直接选择目录）".into())
-        } else {
-            scan(&p, &selected, &self.state(&root)?.config.maven)
-        };
+        let result = scan(&p, &selected, &self.state(&root)?.config.maven);
         self.state(&root)?.status = match &result {
             Ok(apis) => format!(
-                "解析到 {} 个接口。填写 YApi 地址和项目 token，然后预览。",
+                "解析到 {} 个接口。核对 YApi 地址，输入项目 token 或解锁后预览。",
                 apis.len()
             ),
             Err(error) => format!("解析失败：{error}\n未生成同步预览，没有写入 YApi。"),

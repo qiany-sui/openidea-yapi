@@ -13,12 +13,16 @@
 1. 从 [GitHub Releases](https://github.com/qiany-sui/openidea-yapi/releases) 下载 `nc.yapi-0.2.5.oiplugin`，在 OpenIDEA 插件设置中选择 **从插件包文件安装…**。正式发行包由 `nc` 发布者签名，下载后可用附件 `SHA256SUMS` 核验。市场审核及索引同步完成后，也可在插件市场搜索 **Java YApi Sync** 安装；Release 发布和市场上架是两个独立步骤。
 2. 安装 curl，并在 OpenIDEA 的正常权限界面为 `process:curl` 授权实际可执行文件。插件按程序名 `curl` 调用，不写死系统路径，也不经过 shell；Windows 应选择 `curl.exe`，不是 PowerShell 的命令别名。macOS、Linux 选择本机实际的 curl。无需凭据管理工具。
 3. 如 DTO 或 `ApiResponse<T>` 来自外部依赖，安装 JDK 17+ 与 Maven，在插件权限页分别授权 `process:java`、`process:mvn`。Java 元数据读取器已包含在插件内，不需要安装辅助服务。Maven 必须能使用本机已有依赖（含 `maven-dependency-plugin:3.8.1` 与 `maven-help-plugin`）；缺少缓存时先在正常 Maven 环境下载。本插件以离线模式运行，不自动拉取依赖。自定义 `settings.xml` 或本地仓库可在面板的「Maven 依赖解析设置」填写路径。
-4. 打开并信任 Java 项目，在 Controller 编辑器或项目树的 Java 文件上执行 **YApi：预览并同步 Controller**。支持多选文件；不递归同步选中的目录。
-5. 填写 YApi 服务地址（例如 `http://yapi.intranet:3000`，允许服务部署子路径）和 **YApi 项目 token**。从 YApi 项目「设置 → token」获取，不是个人登录 token。
-6. 点击 **生成同步预览**。项目 ID 由 token 对应的 YApi 项目获取，在预览里显示项目名称、ID、接口和待写入字段。
+4. 打开并信任 Java 项目，在 Controller 编辑器或项目树的 Java 文件、目录上执行 **YApi：预览并同步 Controller**。可以混选多个文件和目录。插件递归查找目录里的 Spring Controller，按注解识别接口，自动去重重叠选区。
+5. 填写 YApi 服务地址（例如 `http://yapi.intranet:3000`，允许服务部署子路径），从 YApi 项目「设置 → token」获取 **项目 token**。默认只在当前会话使用。需要重启后复用时，勾选 **在本机加密保存 token**，设置独立的长口令。
+6. 点击 **生成同步预览**。只有预览成功后才按勾选状态保存或替换密文。下次选择同一项目和地址时，留空 token，输入口令并点击 **解锁并预览**。预览会显示项目名称、ID、接口和待写入字段。
 7. 勾选接口，点击 **同步选中接口…**，在原生确认框核对目标后同步。再次同步相同内容显示「未变化」。取消不会写入。
 
-当前编辑器未保存的源码参与解析。预览后源码或远端文档改变会要求重新预览。YApi 没有条件更新接口，检查与写入之间仍有短暂并发窗口；不要同时编辑同一接口。网络超时不自动重试，结果不明时重新预览，可避免盲目重复新增。
+每次最多预览 200 个接口。目录扫描遵循 OpenIDEA 的文件忽略规则，跳过没有接口映射的普通 Java 类。出现重复路由、无法解析的接口或超过扫描上限时，会中止整次预览。建议在项目树中选取较小的业务目录。
+
+接口标题优先取方法 Javadoc 的首行说明（支持 `@description`），其次取 `@Operation(summary=...)` 或 `@ApiOperation(value=...)`，再取紧邻方法的 `//` 或 `/* ... */` 注释。如果都没有，依次尝试注解的 `description` 或 `notes` 和方法名。多行注释的后续说明用于新增接口的备注，更新已有接口时保留手工备注。
+
+当前编辑器未保存的源码参与解析。同步前会重新扫描原选区，目录中的接口增减、接口文档字段或远端文档改变时需要重新预览。YApi 没有条件更新接口，检查与写入之间仍有短暂并发窗口，请避免同时编辑同一接口。网络超时不自动重试，结果不明时重新预览，可避免盲目重复新增。
 
 0.1.2 修复解析失败时面板仍显示未选择 Controller 或旧状态的问题。命令会先记录当前选择并使旧预览失效，再显示解析结果；请求体和响应体的类型错误会标明 Controller、方法、接口路径及失败字段。直接点击预览但尚未选择文件时，会尝试使用当前 Java 编辑器。解析失败时不请求 YApi，不生成可同步的部分预览。
 
@@ -32,16 +36,18 @@
 | --- | --- |
 | `project.read` | 读取所选 Controller 和项目内 DTO 源码；小项目保持全量读取，超过 5000 个 Java 文件时按需查找接口相关类型，每次实际读取最多 5000 个文件、总计 20 MiB，单文件最多 1 MiB |
 | `editor.read` | 获取当前 Controller 文件入口 |
-| `storage` | 按本地项目保存 YApi 地址与 Maven 路径，不保存 token 或 settings.xml 内容 |
+| `storage` | 按本地项目保存 YApi 地址与 Maven 路径。仅在主动勾选时保存加密 token，不保存口令、明文 token 或 settings.xml 内容 |
 | `process:curl` | 向用户配置的 YApi 发起 HTTP(S) 请求，兼容内网 HTTP |
 | `process:mvn`（可选） | 外部类型缺失时读取当前 Maven 模块依赖树，支持多模块 reactor，不执行 compile/package 生命周期 |
 | `process:java`（可选） | 运行包内读取器，以 ASM 提取 JAR 的字段、泛型、注解和 getter 签名；不加载或执行业务类 |
 
-官方动态网络授权不接受任意内网 HTTP；内置 secrets 仅支持请求头替换，而标准 YApi 从 query 或 JSON body 接受 token。因此使用官方授权的系统进程能力。curl 的 token 和 JSON 通过 stdin 传入，不使用 shell，不把 token 放入进程 argv；禁用默认 curl 配置、不跟随重定向、不关闭 TLS 校验。插件不会输出服务端原始错误正文、curl stderr 或 token。
+标准 YApi 的 GET 请求通过 query 传入 token，OpenIDEA 的 secrets 无法向该位置或 curl 注入凭据。为兼容内网 HTTP，插件使用官方授权的系统进程能力。curl 的 token 和 JSON 通过 stdin 传入，不使用 shell，不把 token 放入进程 argv。插件禁用默认 curl 配置、不跟随重定向、不关闭 TLS 校验，不输出服务端原始错误正文、curl stderr 或 token。
 
 HTTP 是明文传输，只应在你认可的内网使用。GET 的 query token 符合标准 YApi 协议，服务端及代理应避免记录敏感 query。插件无后台上传，只在预览和确认同步时连接指定服务。
 
-所有平台统一使用会话 token，仅保存在当前插件 WASM 实例的内存中，不保存到磁盘或系统凭据库。重启、重载或实例空闲回收后需重新输入；同一实例内可留空复用。token 按本地项目及 YApi 地址隔离，切换地址时清空旧 token。点击「清除会话 token」会立即清除当前项目的内存 token 并使预览失效。重新打开项目或提示未选择 Controller 时，先在文件上重新执行同步命令。
+会话 token 只在当前 WASM 实例内复用，切换服务地址时清空。插件重载、重启或空闲回收后需重新输入 token 或用口令解锁。加密保存使用插件私有存储，不写入项目文件，不调用系统凭据库。每次保存都会生成随机盐和 nonce，以 Argon2id（19 MiB、2 次迭代、并行度 1）派生密钥，用 AES-256-GCM 加密，并将项目根路径和规范化的服务地址绑定到密文。移动项目或更换部署子路径后需重新配置。持有密文的人可以离线尝试口令，请使用独立的长口令。
+
+**清除会话 token** 会立即锁定已保存的 token 并使预览失效。**删除本机加密 token** 经确认后清除当前项目和地址的密文与会话，不影响 YApi 服务端。忘记口令时可重新输入项目 token 并勾选加密保存，预览成功后用新口令替换。未勾选时，新输入的 token 只用于当前会话，原密文保留。
 
 同一个 WASM 包使用官方 SDK 的进程接口，支持配置各平台的 curl；但仍要求本机存在可用的 curl 并正常授权。0.2.0 已在 macOS ARM64、OpenIDEA 0.1.45 完成桌面安装、Java/Maven 授权、解析、预览及重复同步验收。Windows、Linux 尚未完成桌面实机验收，不将相同代码路径视作三平台测试通过。
 

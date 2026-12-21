@@ -18,13 +18,60 @@ pub struct Api {
     pub response_schema: Value,
 }
 
-struct Source {
+pub(crate) struct Source {
+    path: String,
     classes: Vec<JavaClass>,
     package: String,
     imports: Vec<String>,
 }
 
-struct Sources {
+fn inherits_mappings(cls: &JavaClass) -> bool {
+    cls.declaration
+        .split_whitespace()
+        .any(|w| matches!(w, "extends" | "implements"))
+}
+
+impl Source {
+    pub(crate) fn has_controller(&self) -> bool {
+        self.classes.iter().any(|c| {
+            spring::is_controller(c)
+                && (inherits_mappings(c)
+                    || c.methods
+                        .iter()
+                        .any(|m| m.anns.iter().any(|a| a.name.ends_with("Mapping"))))
+        })
+    }
+
+    // 文件路径仅用于缩小查找范围，真实类型身份以源码声明为准。
+    pub(crate) fn declares_any(&self, names: &[String]) -> bool {
+        self.classes.iter().any(|c| {
+            if self.package.is_empty() {
+                names.contains(&c.qualified_name)
+            } else {
+                names.contains(&format!("{}.{}", self.package, c.qualified_name))
+            }
+        })
+    }
+
+    pub(crate) fn check_top_level_types(&self) -> Result<(), String> {
+        if self
+            .classes
+            .iter()
+            .filter(|c| !c.qualified_name.contains('.'))
+            .count()
+            > 1
+        {
+            return Err(format!(
+                "大项目按需解析要求每个顶层类型使用独立文件，请拆分 {} 中的多个顶层类型",
+                self.path
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Sources {
     files: Vec<Source>,
     missing: std::cell::RefCell<Vec<String>>,
 }
@@ -35,7 +82,7 @@ impl std::ops::Deref for Sources {
     }
 }
 
-fn source(text: &str) -> Source {
+pub(crate) fn source(path: &str, text: &str) -> Source {
     let java = JavaFile::parse(text);
     let code: String = java.code.iter().collect();
     let mut package = String::new();
@@ -50,33 +97,11 @@ fn source(text: &str) -> Source {
         }
     }
     Source {
+        path: path.into(),
         classes: java.classes,
         package,
         imports,
     }
-}
-
-// 文件路径仅用于缩小查找范围，真实类型身份以源码声明为准。
-pub(crate) fn declared_types(text: &str) -> Vec<String> {
-    let s = source(text);
-    s.classes
-        .iter()
-        .map(|c| {
-            if s.package.is_empty() {
-                c.qualified_name.clone()
-            } else {
-                format!("{}.{}", s.package, c.qualified_name)
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn top_level_type_count(text: &str) -> usize {
-    JavaFile::parse(text)
-        .classes
-        .iter()
-        .filter(|c| !c.qualified_name.contains('.'))
-        .count()
 }
 
 fn generic(t: &str) -> Result<(&str, Vec<&str>), String> {
@@ -745,15 +770,40 @@ pub fn analyze_with_resolver(
     selected: &[String],
     resolver: &mut impl FnMut(&[String]) -> Result<Vec<(String, String)>, String>,
 ) -> Result<Vec<Api>, String> {
-    let mut input = input.to_vec();
+    let mut files = Sources::default();
+    for (path, text) in input {
+        files.push(source(path, text));
+    }
+    files.analyze(selected, resolver)
+}
+
+impl Sources {
+    pub(crate) fn push(&mut self, file: Source) {
+        self.files.push(file);
+    }
+
+    pub(crate) fn analyze(
+        &mut self,
+        selected: &[String],
+        resolver: &mut impl FnMut(&[String]) -> Result<Vec<(String, String)>, String>,
+    ) -> Result<Vec<Api>, String> {
+        // 目录内的 Controller 共享项目源码解析结果，各模块按需加载的依赖只对本次解析有效。
+        let project_files = self.files.len();
+        let result = analyze_resolving(self, selected, resolver);
+        self.files.truncate(project_files);
+        result
+    }
+}
+
+fn analyze_resolving(
+    files: &mut Sources,
+    selected: &[String],
+    resolver: &mut impl FnMut(&[String]) -> Result<Vec<(String, String)>, String>,
+) -> Result<Vec<Api>, String> {
     let mut added = BTreeSet::new();
     for _ in 0..64 {
-        let files = Sources {
-            files: input.iter().map(|(_, s)| source(s)).collect(),
-            missing: Default::default(),
-        };
-        let result = analyze_sources(&input, selected, &files);
-        let missing = files.missing.into_inner();
+        let result = analyze_sources(selected, files);
+        let missing = files.missing.take();
         if result.is_ok() || missing.is_empty() {
             return result;
         }
@@ -766,30 +816,19 @@ pub fn analyze_with_resolver(
             if !added.insert(path.clone()) {
                 return Err("依赖类型解析没有进展，请核对依赖版本和类型名".into());
             }
-            input.push((path, text));
+            files.push(source(&path, &text));
         }
     }
     Err("类型引用超过 64 次，请缩小同步范围".into())
 }
 
-fn analyze_sources(
-    input: &[(String, String)],
-    selected: &[String],
-    files: &Sources,
-) -> Result<Vec<Api>, String> {
+fn analyze_sources(selected: &[String], files: &Sources) -> Result<Vec<Api>, String> {
     let mut out = Vec::new();
     let mut identities = BTreeSet::new();
-    for ((path, _), file) in input
-        .iter()
-        .zip(files.iter())
-        .filter(|((p, _), _)| selected.contains(p))
-    {
+    for file in files.iter().filter(|file| selected.contains(&file.path)) {
+        let path = &file.path;
         for cls in file.classes.iter().filter(|c| spring::is_controller(c)) {
-            if cls
-                .declaration
-                .split_whitespace()
-                .any(|w| w == "extends" || w == "implements")
-            {
+            if inherits_mappings(cls) {
                 return Err(format!("{path}：Controller 继承映射暂不支持"));
             }
             let bases = mappings(&cls.anns)?;

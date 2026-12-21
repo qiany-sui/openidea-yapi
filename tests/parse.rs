@@ -1,6 +1,80 @@
 use openidea_yapi::parse::analyze;
 
 #[test]
+fn issue_10_method_comments_supply_titles_and_keep_details() {
+    let text = r#"@RestController class Orders {
+        /** 批量查询
+         * 按订单号返回结果
+         * @param id 订单号
+         */
+        @Operation(summary = "旧标题")
+        @GetMapping({"/orders", "/legacy"})
+        public String[] list(@RequestParam String id) { return null; }
+
+        // 关闭订单
+        // 仅支持待付款订单
+        @PostMapping("/close") public void close() {}
+
+        @GetMapping("/total")
+        /* 统计订单 */
+        public int total() { return 0; }
+
+        /**
+         * @Description: 导出订单
+         * @author example
+         */
+        @PostMapping("/export") public void export() {}
+    }"#;
+    let apis = analyze(
+        &[("Orders.java".into(), text.into())],
+        &["Orders.java".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        apis.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+        ["批量查询", "批量查询", "关闭订单", "统计订单", "导出订单"]
+    );
+    assert_eq!(apis[0].description, "按订单号返回结果");
+    assert_eq!(apis[0].query[0]["desc"], "订单号");
+    assert_eq!(apis[2].description, "仅支持待付款订单");
+}
+
+#[test]
+fn issue_10_titles_do_not_leak_from_neighbours_or_annotation_arguments() {
+    let text = r#"@RestController class C {
+        private String field; // 字段备注
+        @GetMapping(/* 参数注释 */ "/a") public String a() {return "";} // 上一方法
+        @GetMapping("/b") public String b(/** 参数 */ @RequestParam String id) {return "";}
+        // 维护备注
+        @Operation(description = "说明", summary = "接口摘要")
+        @GetMapping("/c") public String c() {return "";}
+        @ApiOperation(notes = "说明", value = "旧版摘要")
+        @GetMapping("/d") public String d() {return "";}
+        // 单独的分组说明
+
+        @GetMapping("/e") public String e() {return "";}
+        @Operation(description = "独立说明")
+        @GetMapping("/f") public String f() {return "";}
+        // 注释标题
+        @Operation(description = "补充说明")
+        @GetMapping("/g") public String g() {return "";}
+    }"#;
+    let apis = analyze(&[("C.java".into(), text.into())], &["C.java".into()]).unwrap();
+    assert_eq!(
+        apis.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(),
+        [
+            "a",
+            "b",
+            "接口摘要",
+            "旧版摘要",
+            "e",
+            "独立说明",
+            "注释标题"
+        ]
+    );
+}
+
+#[test]
 fn unknown_body_reports_controller_method_route_and_field() {
     let text = r#"@RestController class CallbackController {
         @PostMapping("/internal/v1/callback") public String receive(@RequestBody Input body) { return ""; }
