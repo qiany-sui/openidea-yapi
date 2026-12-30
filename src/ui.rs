@@ -49,13 +49,72 @@ fn config_key(root: &str) -> String {
     )
 }
 
+const MAX_JAVA_FILES: usize = 5000;
+const JAVA_SEARCH_LIMIT: u32 = MAX_JAVA_FILES as u32 + 1;
+
+fn source_limit(total: u64, size: u64) -> Option<&'static str> {
+    if size > 1024 * 1024 {
+        Some("单个 Java 文件超过 1 MiB，请缩小源码文件后同步")
+    } else if total + size > 20 * 1024 * 1024 {
+        Some("Java 源码超过 20 MiB，请打开较小的模块后同步")
+    } else {
+        None
+    }
+}
+
+fn read_java(p: &Project, task: &host::Task, path: &str, count: usize) -> Result<String, Error> {
+    if task.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if count >= MAX_JAVA_FILES {
+        return Err("接口相关 Java 源码超过 5000 个文件，请减少所选 Controller".into());
+    }
+    task.report(count as u32, None, Some("读取接口相关 Java 源码"));
+    p.read_file(path)
+}
+
+// 只有完整源码能放进预算时，才全量解析以兼容多顶层类和非标准文件名。
+fn small_project_sources(
+    p: &Project,
+    task: &host::Task,
+    paths: &BTreeSet<String>,
+) -> Result<Option<BTreeMap<String, String>>, Error> {
+    if paths.len() > MAX_JAVA_FILES {
+        return Ok(None);
+    }
+    let mut total = 0;
+    for path in paths {
+        if task.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let size = p.stat(path)?.size;
+        if source_limit(total, size).is_some() {
+            return Ok(None);
+        }
+        total += size;
+    }
+    // 未保存的编辑器内容可能比磁盘文件大，超限时丢弃整份缓存，按选区重新读取。
+    let mut files = BTreeMap::new();
+    total = 0;
+    for path in paths {
+        let text = read_java(p, task, path, files.len())?;
+        let size = text.len() as u64;
+        if source_limit(total, size).is_some() {
+            return Ok(None);
+        }
+        total += size;
+        files.insert(path.clone(), text);
+    }
+    Ok(Some(files))
+}
+
 fn directory_files(p: &Project, prefix: &str) -> Result<Vec<String>, Error> {
     let root = format!("{}/", p.root()?.trim_end_matches('/'));
     let relative = prefix.strip_prefix(&root).ok_or("所选目录不在当前项目内")?;
     // 文件夹名里的 glob 字符不能改变选区，搜索后再按完整目录前缀过滤。
     let pattern = relative.replace(['*', '?', '[', ']', '{', '}', '\\'], "?");
-    let mut found = p.find_files(&format!("{pattern}**/*.java"), 5001)?;
-    if found.len() > 5000 {
+    let mut found = p.find_files(&format!("{pattern}**/*.java"), JAVA_SEARCH_LIMIT)?;
+    if found.len() > MAX_JAVA_FILES {
         return Err("所选目录中的 Java 文件超过 5000 个，请选择较小的目录".into());
     }
     found.retain(|path| path.starts_with(prefix));
@@ -67,12 +126,10 @@ fn scan(p: &Project, selected: &[String], config: &MavenConfig) -> Result<Vec<pa
     if selected.is_empty() {
         return Err("请在 Controller 文件或目录上执行「YApi：预览并同步」".into());
     }
-    let mut paths: BTreeSet<_> = p.find_files("**/*.java", 5001)?.into_iter().collect();
-    // 小项目保留多顶层类/非标准文件名的解析兼容；大项目只读取接口用到的类型。
-    let on_demand = paths.len() > 5000;
-    if on_demand {
-        paths.clear();
-    }
+    let mut paths: BTreeSet<_> = p
+        .find_files("**/*.java", JAVA_SEARCH_LIMIT)?
+        .into_iter()
+        .collect();
     let mut directories = BTreeSet::new();
     let mut controllers = BTreeSet::new();
     for path in selected {
@@ -80,47 +137,47 @@ fn scan(p: &Project, selected: &[String], config: &MavenConfig) -> Result<Vec<pa
             controllers.insert(path.clone());
             paths.insert(path.clone());
         } else if p.stat(path)?.kind == FileKind::Directory {
-            let prefix = format!("{}/", path.trim_end_matches('/'));
-            if directories.insert(prefix.clone()) && on_demand {
-                paths.extend(directory_files(p, &prefix)?);
-            }
+            directories.insert(format!("{}/", path.trim_end_matches('/')));
         } else {
             return Err("请选择 Java Controller 文件或目录".into());
         }
     }
-    let mut total = 0;
-    let mut cache = BTreeMap::<String, String>::new();
-    let mut read = |path: &str| -> Result<String, Error> {
+    let project_files = small_project_sources(p, &task, &paths)?;
+    let on_demand = project_files.is_none();
+    let mut cache = project_files.unwrap_or_default();
+    let mut total: u64 = cache.values().map(|text| text.len() as u64).sum();
+    let mut load = |cache: &mut BTreeMap<String, String>, path: &str| -> Result<(), Error> {
+        if cache.contains_key(path) {
+            return Ok(());
+        }
+        let text = read_java(p, &task, path, cache.len())?;
+        if let Some(error) = source_limit(total, text.len() as u64) {
+            return Err(error.into());
+        }
+        total += text.len() as u64;
+        cache.insert(path.to_owned(), text);
+        Ok(())
+    };
+    if on_demand {
+        paths = controllers.clone();
+        for prefix in &directories {
+            paths.extend(directory_files(p, prefix)?);
+        }
+        for path in paths {
+            load(&mut cache, &path)?;
+        }
+    }
+    let mut input = parse::Sources::default();
+    for (path, text) in &cache {
         if task.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        if let Some(text) = cache.get(path) {
-            return Ok(text.clone());
-        }
-        task.report(cache.len() as u32, None, Some("读取接口相关 Java 源码"));
-        if cache.len() >= 5000 {
-            return Err("接口相关 Java 源码超过 5000 个文件，请减少所选 Controller".into());
-        }
-        let text = p.read_file(path)?;
-        if text.len() > 1024 * 1024 {
-            return Err("单个 Java 文件超过 1 MiB，请缩小源码文件后同步".into());
-        }
-        total += text.len();
-        if total > 20 * 1024 * 1024 {
-            return Err("Java 源码超过 20 MiB，请打开较小的模块后同步".into());
-        }
-        cache.insert(path.to_owned(), text.clone());
-        Ok(text)
-    };
-    let mut input = parse::Sources::default();
-    for path in paths {
-        let text = read(&path)?;
-        let file = parse::source(&path, &text);
+        let file = parse::source(path, text);
         if directories.iter().any(|dir| path.starts_with(dir)) && file.has_controller() {
             controllers.insert(path.clone());
         }
         if on_demand {
-            if !controllers.contains(&path) {
+            if !controllers.contains(path) {
                 continue;
             }
             file.check_top_level_types()?;
@@ -146,9 +203,9 @@ fn scan(p: &Project, selected: &[String], config: &MavenConfig) -> Result<Vec<pa
                     // 成员类型声明在外部类文件中，例如 dto.Outer.Inner 位于 Outer.java。
                     for simple in name.rsplit('.') {
                         let found = p
-                            .find_files(&format!("**/{simple}.java"), 5001)
+                            .find_files(&format!("**/{simple}.java"), JAVA_SEARCH_LIMIT)
                             .map_err(|e| e.to_string())?;
-                        if found.len() > 5000 {
+                        if found.len() > MAX_JAVA_FILES {
                             return Err(format!(
                                 "类型 {simple} 的候选源码超过 5000 个，请打开较小的模块"
                             ));
@@ -158,11 +215,12 @@ fn scan(p: &Project, selected: &[String], config: &MavenConfig) -> Result<Vec<pa
                 }
                 let mut sources = Vec::new();
                 for candidate in candidates {
-                    let text = read(&candidate).map_err(|e| e.to_string())?;
-                    let file = parse::source(&candidate, &text);
+                    load(&mut cache, &candidate).map_err(|e| e.to_string())?;
+                    let text = &cache[&candidate];
+                    let file = parse::source(&candidate, text);
                     if file.declares_any(names) {
                         file.check_top_level_types()?;
-                        sources.push((candidate, text));
+                        sources.push((candidate, text.clone()));
                     }
                 }
                 if !sources.is_empty() {

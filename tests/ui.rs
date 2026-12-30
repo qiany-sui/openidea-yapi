@@ -586,6 +586,111 @@ fn issue_10_large_folder_is_not_silently_truncated() {
 }
 
 #[test]
+fn issue_11_small_file_count_over_20_mib_previews_and_syncs_only_selected_api() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "editor.read",
+        "storage",
+        "process:curl",
+    ]);
+    let filler = format!("/*{}*/", "注".repeat((1024 * 1024 - 4) / 3));
+    for i in 0..20 {
+        h.add_file(&format!("other/Unused{i}.java"), &filler);
+    }
+    h.add_dir("web");
+    h.add_file(
+        "web/Orders.java",
+        r#"package web; import dto.Order; @RestController class Orders {
+            @GetMapping("/orders") public Order list(){return null;}
+        }"#,
+    );
+    h.add_file("other/Outside.java", JAVA);
+    h.add_file("model/Order.java", "package dto; class Order { int id; }");
+    h.open_editor(
+        "/project/model/Order.java",
+        "java",
+        "package dto; class Order { String number; }",
+        &[],
+    );
+    h.select_paths(&["/project/web/Orders.java"]);
+    let mut p = YapiPlugin::default();
+    p.run_command("preview", &h.invocation(), None).unwrap();
+    assert!(last(&h)["status"].as_str().unwrap().contains("1 个接口"));
+    assert!(h.process_runs().is_empty());
+
+    h.on_process("curl", |_, stdin| {
+        let input = stdin.unwrap();
+        let data = if input.contains("/api/project/get") {
+            json!({"_id":1,"name":"fixture"})
+        } else if input.contains("/api/interface/list_menu") {
+            json!([{"_id":2,"name":"Orders","list":[]}])
+        } else {
+            assert!(input.contains("/api/interface/add"));
+            assert!(input.contains("/orders"));
+            json!({"_id":3})
+        };
+        Ok(ProcessOutput {
+            status: Some(0),
+            stdout: format!("{}\nOI_YAPI_STATUS:200", json!({"errcode":0,"data":data})),
+            stderr: String::new(),
+        })
+    });
+    event(
+        &mut p,
+        &h,
+        json!({"action":"preview","base":"http://fixture","token":"fixture-token"}),
+    );
+    let view = last(&h);
+    let items = view["plan"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["path"], "/orders");
+    let schema: Value =
+        serde_json::from_str(items[0]["payload"]["res_body"].as_str().unwrap()).unwrap();
+    assert_eq!(schema["properties"]["number"]["type"], "string");
+    h.answer_next_prompt(Some(&[]));
+    event(
+        &mut p,
+        &h,
+        json!({"action":"sync","nonce":view["nonce"],"selected":[0]}),
+    );
+    assert!(last(&h)["status"].as_str().unwrap().contains("新增 1"));
+    h.select_paths(&["/project/web"]);
+    p.run_command("preview", &h.invocation(), None).unwrap();
+    assert!(last(&h)["status"].as_str().unwrap().contains("1 个接口"));
+
+    // 选区本身超限时不能截断目录，或沿用上次预览。
+    let before = h.process_runs().len();
+    h.select_paths(&["/project"]);
+    let error = p.run_command("preview", &h.invocation(), None).unwrap_err();
+    assert!(error.to_string().contains("20 MiB"), "{error}");
+    assert!(last(&h)["plan"].is_null());
+    assert_eq!(h.process_runs().len(), before);
+}
+
+#[test]
+fn issue_11_oversized_file_only_blocks_when_needed() {
+    let large = " ".repeat(1024 * 1024 + 1);
+    for unsaved in [false, true] {
+        let h = MockHost::install();
+        h.add_file("Demo.java", JAVA);
+        if unsaved {
+            h.add_file("Big.java", "class Big {}");
+            h.open_editor("/project/Big.java", "java", &large, &[]);
+        } else {
+            h.add_file("Big.java", &large);
+        }
+        let mut p = YapiPlugin::default();
+        h.select_paths(&["/project/Demo.java"]);
+        p.run_command("preview", &h.invocation(), None).unwrap();
+        h.select_paths(&["/project/Big.java"]);
+        let error = p.run_command("preview", &h.invocation(), None).unwrap_err();
+        assert!(error.to_string().contains("1 MiB"), "{error}");
+        assert!(last(&h)["plan"].is_null());
+        assert!(h.process_runs().is_empty());
+    }
+}
+
+#[test]
 fn large_project_resolves_only_controller_dependencies_across_modules() {
     let h = large_project();
     h.add_file(
