@@ -428,3 +428,89 @@ fn unsupported_class_serialization_is_rejected() {
         );
     }
 }
+
+#[test]
+fn binary_json_fields_match_jackson_default_shapes() {
+    let source = r#"@RestController class Demo {
+        @PostMapping("/bytes") public Payload echo(@RequestBody Payload body) { return body; }
+        @PostMapping("/record") public BinaryRecord record(@RequestBody BinaryRecord body) { return body; }
+    }
+    class Payload {
+        @NotNull byte[] payload;
+        Byte[] boxed;
+        java.lang.Byte[] qualifiedBoxed;
+        int[] numbers;
+        byte[][] nested;
+        byte [ ] spaced;
+        java.util.List<byte[]> chunks;
+        java.util.Map<String, byte[]> mapping;
+        Envelope<byte[]> envelope;
+        byte scalar;
+    }
+    class Envelope<T> { T value; }
+    record BinaryRecord(byte[] payload, Byte[] boxed) {}
+    "#;
+    let apis = analyze(
+        &[("Demo.java".into(), source.into())],
+        &["Demo.java".into()],
+    )
+    .unwrap();
+    let integer_array = serde_json::json!({"type":"array","items":{"type":"integer"}});
+    let binary = serde_json::json!({"type":"string"});
+    for api in apis {
+        for schema in [api.request_schema.unwrap(), api.response_schema] {
+            let fields = &schema["properties"];
+            assert_eq!(fields["payload"]["type"], "string");
+            assert!(fields["payload"].get("items").is_none());
+            assert_eq!(fields["boxed"], integer_array);
+            if api.path == "/bytes" {
+                assert!(
+                    schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&serde_json::json!("payload"))
+                );
+                assert_eq!(fields["qualifiedBoxed"], integer_array);
+                assert_eq!(fields["numbers"], integer_array);
+                assert_eq!(
+                    fields["nested"],
+                    serde_json::json!({"type":"array","items":binary})
+                );
+                assert_eq!(fields["spaced"], binary);
+                assert_eq!(
+                    fields["chunks"],
+                    serde_json::json!({"type":"array","items":binary})
+                );
+                assert_eq!(
+                    fields["mapping"],
+                    serde_json::json!({"type":"object","additionalProperties":binary})
+                );
+                assert_eq!(fields["envelope"]["properties"]["value"], binary);
+                assert_eq!(fields["scalar"], serde_json::json!({"type":"integer"}));
+            }
+        }
+    }
+}
+
+#[test]
+fn binary_json_change_does_not_change_query_parameter_validation() {
+    let source = r#"@RestController class Demo {
+        @GetMapping("/query") public String query(@RequestParam byte[] value) { return ""; }
+    }"#;
+    let apis = analyze(
+        &[("Demo.java".into(), source.into())],
+        &["Demo.java".into()],
+    )
+    .unwrap();
+    assert_eq!(apis[0].query[0]["name"], "value");
+    let source = r#"@RestController class Demo {
+        @GetMapping("/query") public String query(Filter filter) { return ""; }
+    } class Filter { byte[] payload; }
+    "#;
+    let error = analyze(
+        &[("Demo.java".into(), source.into())],
+        &["Demo.java".into()],
+    )
+    .unwrap_err();
+    assert!(error.contains("复杂查询参数 payload"), "{error}");
+}

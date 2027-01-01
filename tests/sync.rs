@@ -288,3 +288,53 @@ fn issue_7_reported_dto_syncs_updates_and_remains_idempotent() {
     }
     assert_eq!(server.writes.len(), 2);
 }
+
+#[test]
+fn binary_schema_migrates_old_array_examples_and_preserves_unrelated_metadata() {
+    let source = r#"@RestController class Demo {
+        @PostMapping("/bytes") public Payload echo(@RequestBody Payload body) { return body; }
+    } class Payload { byte[] data; Byte[] boxed; String note; }"#;
+    let apis = parse::analyze(
+        &[("Demo.java".into(), source.into())],
+        &["Demo.java".into()],
+    )
+    .unwrap();
+    let mut old = apis.clone();
+    let api = &mut old[0];
+    for schema in [
+        api.request_schema.as_mut().unwrap(),
+        &mut api.response_schema,
+    ] {
+        schema["properties"]["data"] = json!({"type":"array","items":{"type":"integer"}});
+    }
+    let mut server = Server::default();
+    let initial = preview(&mut server, &old).unwrap();
+    execute(&mut server, &initial, &[0]).unwrap();
+    for body in ["req_body_other", "res_body"] {
+        let mut schema: Value =
+            serde_json::from_str(server.interfaces[0][body].as_str().unwrap()).unwrap();
+        schema["properties"]["data"]["example"] = json!([1, 2, 3]);
+        schema["properties"]["data"]["mock"] = json!({"mock":"old array"});
+        schema["properties"]["note"]["example"] = json!("keep");
+        server.interfaces[0][body] = json!(schema.to_string());
+    }
+    let plan = preview(&mut server, &apis).unwrap();
+    assert_eq!(plan.items[0].action, "更新");
+    assert_eq!(server.writes.len(), 1);
+    execute(&mut server, &plan, &[0]).unwrap();
+    assert_eq!(server.interfaces[0]["_id"], 10);
+    for body in ["req_body_other", "res_body"] {
+        let schema: Value =
+            serde_json::from_str(server.interfaces[0][body].as_str().unwrap()).unwrap();
+        assert_eq!(schema["properties"]["data"], json!({"type":"string"}));
+        assert_eq!(schema["properties"]["note"]["example"], "keep");
+        assert_eq!(
+            schema["properties"]["boxed"],
+            json!({"type":"array","items":{"type":"integer"}})
+        );
+    }
+    let retry = preview(&mut server, &apis).unwrap();
+    assert_eq!(retry.items[0].action, "未变化");
+    execute(&mut server, &retry, &[0]).unwrap();
+    assert_eq!(server.writes.len(), 2);
+}

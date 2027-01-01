@@ -251,6 +251,13 @@ fn enum_schema(base: &str, cls: &JavaClass) -> Result<Value, String> {
     Ok(json!({"type":"string", "enum":values}))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaMode {
+    RequestBody,
+    ResponseBody,
+    Parameters,
+}
+
 fn schema(
     ty: &str,
     context: &Source,
@@ -258,15 +265,24 @@ fn schema(
     files: &Sources,
     vars: &BTreeMap<String, Value>,
     stack: &mut Vec<String>,
-    response: bool,
+    mode: SchemaMode,
 ) -> Result<Value, String> {
+    let response = mode == SchemaMode::ResponseBody;
     let t = ty.trim();
     if let Some(v) = vars.get(t) {
         return Ok(v.clone());
     }
-    if let Some(inner) = t.strip_suffix("[]") {
+    if let Some(inner) = t
+        .strip_suffix(']')
+        .and_then(|t| t.trim_end().strip_suffix('['))
+    {
+        // Jackson represents primitive byte arrays as Base64 strings in JSON.
+        // Boxed Byte[], other arrays, and Spring parameter binding are distinct.
+        if mode != SchemaMode::Parameters && inner.trim() == "byte" {
+            return Ok(json!({"type":"string"}));
+        }
         return Ok(
-            json!({"type":"array","items":schema(inner,context,scope,files,vars,stack,response)?}),
+            json!({"type":"array","items":schema(inner,context,scope,files,vars,stack,mode)?}),
         );
     }
     let (base, args) = generic(t)?;
@@ -293,7 +309,7 @@ fn schema(
         return Ok(json!({}));
     }
     if matches!(short, "ResponseEntity" | "HttpEntity") && args.len() == 1 {
-        return schema(args[0], context, scope, files, vars, stack, response);
+        return schema(args[0], context, scope, files, vars, stack, mode);
     }
     if matches!(
         short,
@@ -301,7 +317,7 @@ fn schema(
     ) && args.len() == 1
     {
         return Ok(
-            json!({"type":"array","items":schema(args[0],context,scope,files,vars,stack,response)?}),
+            json!({"type":"array","items":schema(args[0],context,scope,files,vars,stack,mode)?}),
         );
     }
     if matches!(short, "Map" | "HashMap" | "LinkedHashMap")
@@ -309,7 +325,7 @@ fn schema(
         && matches!(args[0], "String" | "java.lang.String")
     {
         return Ok(
-            json!({"type":"object","additionalProperties":schema(args[1],context,scope,files,vars,stack,response)?}),
+            json!({"type":"object","additionalProperties":schema(args[1],context,scope,files,vars,stack,mode)?}),
         );
     }
     let (file, cls) = resolve(base, context, scope, files)?;
@@ -352,7 +368,7 @@ fn schema(
     for (p, a) in params.iter().zip(args) {
         bindings.insert(
             (*p).into(),
-            schema(a, context, scope, files, vars, stack, response)?,
+            schema(a, context, scope, files, vars, stack, mode)?,
         );
     }
     let mut filtered = cls.clone();
@@ -564,7 +580,7 @@ fn schema(
             files,
             &bindings,
             stack,
-            response,
+            mode,
         )
         .map_err(|error| format!("字段 {base}.{}：{error}", f.name))?;
         if !f.desc.is_empty() {
@@ -883,7 +899,7 @@ fn analyze_sources(selected: &[String], files: &Sources) -> Result<Vec<Api>, Str
                                 files,
                                 &BTreeMap::new(),
                                 &mut vec![],
-                                false,
+                                SchemaMode::RequestBody,
                             )
                         })
                         .transpose()
@@ -895,7 +911,7 @@ fn analyze_sources(selected: &[String], files: &Sources) -> Result<Vec<Api>, Str
                         files,
                         &BTreeMap::new(),
                         &mut vec![],
-                        true,
+                        SchemaMode::ResponseBody,
                     )
                     .map_err(|error| format!("{context}\n响应体：{error}"))?;
                     let mut api = Api {
@@ -933,7 +949,7 @@ fn analyze_sources(selected: &[String], files: &Sources) -> Result<Vec<Api>, Str
                             files,
                             &BTreeMap::new(),
                             &mut vec![],
-                            false,
+                            SchemaMode::Parameters,
                         )?;
                         // 未标注的枚举只有解析出类型后才能识别为简单查询参数。
                         if p.location == "object" && shape.get("enum").is_none() {

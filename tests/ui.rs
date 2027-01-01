@@ -1111,3 +1111,61 @@ fn issue_7_reported_dto_reaches_preview_in_large_and_small_projects() {
         assert!(desc.contains("yyyy-MM-dd"), "{schema}");
     }
 }
+
+#[test]
+fn binary_fields_reach_the_preview_payload_without_remote_writes() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "editor.read",
+        "storage",
+        "process:curl",
+    ]);
+    h.add_file(
+        "Demo.java",
+        r#"@RestController class Demo {
+        @PostMapping("/bytes") public Payload echo(@RequestBody Payload body) { return body; }
+    } class Payload { byte[] payload; Byte[] boxed; byte[][] chunks; }"#,
+    );
+    h.select_paths(&["/project/Demo.java"]);
+    h.on_process("curl", |_, stdin| {
+        let request = stdin.unwrap();
+        let data = if request.contains("/api/project/get") {
+            json!({"_id":1,"name":"fixture"})
+        } else if request.contains("/api/interface/list_menu") {
+            json!([])
+        } else {
+            panic!("preview must not write");
+        };
+        Ok(ProcessOutput {
+            status: Some(0),
+            stdout: format!("{}\nOI_YAPI_STATUS:200", json!({"errcode":0,"data":data})),
+            stderr: String::new(),
+        })
+    });
+    let mut plugin = YapiPlugin::default();
+    plugin
+        .run_command("preview", &h.invocation(), None)
+        .unwrap();
+    assert!(h.process_runs().is_empty());
+    event(
+        &mut plugin,
+        &h,
+        json!({"action":"preview","base":"http://fixture","token":"fixture-token"}),
+    );
+    let panel = last(&h);
+    let item = &panel["plan"]["items"][0];
+    assert_eq!(item["action"], "新增", "{}", panel["status"]);
+    for body in ["req_body_other", "res_body"] {
+        let schema: Value = serde_json::from_str(item["payload"][body].as_str().unwrap()).unwrap();
+        assert_eq!(schema["properties"]["payload"], json!({"type":"string"}));
+        assert_eq!(
+            schema["properties"]["boxed"],
+            json!({"type":"array","items":{"type":"integer"}})
+        );
+        assert_eq!(
+            schema["properties"]["chunks"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+    }
+    assert_eq!(h.process_runs().len(), 2);
+}

@@ -177,3 +177,84 @@ fn json_format_from_compiled_fields_getters_and_record_components_reaches_schema
         }
     }
 }
+
+#[test]
+fn compiled_binary_fields_use_the_same_json_schema_as_source() {
+    let java = std::env::var("YAPI_TEST_JAVA").unwrap_or("java".into());
+    let javac = std::path::Path::new(&java).with_file_name(if cfg!(windows) {
+        "javac.exe"
+    } else {
+        "javac"
+    });
+    let dir = std::env::temp_dir().join(format!("yapi-binary-test-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("BinaryDto.java"),
+        r#"package fixture;
+        public class BinaryDto {
+            public byte[] payload;
+            public Byte[] boxed;
+            public byte[][] nested;
+            public java.util.List<byte[]> chunks;
+        }"#,
+    )
+    .unwrap();
+    let compiled = Command::new(javac)
+        .args(["--release", "8", "-d"])
+        .arg(&dir)
+        .arg(dir.join("BinaryDto.java"))
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let mut child = Command::new(java)
+        .args([
+            "-jar",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/resources/java-types.jar"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}\nfixture.BinaryDto",
+        dir.display()
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let metadata: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&output.stdout).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    let apis = analyze_with_resolver(
+        &[("C.java".into(), r#"import fixture.BinaryDto; @RestController class C {
+            @PostMapping("/binary") public BinaryDto echo(@RequestBody BinaryDto body) { return body; }
+        }"#.into())],
+        &["C.java".into()],
+        &mut |_| Ok(metadata.iter().map(|(k,v)| (format!("dependency:{k}"),v.clone())).collect()),
+    ).unwrap();
+    for schema in [
+        apis[0].request_schema.as_ref().unwrap(),
+        &apis[0].response_schema,
+    ] {
+        use serde_json::json;
+        let fields = &schema["properties"];
+        assert_eq!(fields["payload"], json!({"type":"string"}));
+        assert_eq!(
+            fields["boxed"],
+            json!({"type":"array","items":{"type":"integer"}})
+        );
+        assert_eq!(
+            fields["nested"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+        assert_eq!(
+            fields["chunks"],
+            json!({"type":"array","items":{"type":"string"}})
+        );
+    }
+}
